@@ -51,14 +51,20 @@
             app:tabSelectedTextColor="@color/primary_color"
             app:tabTextColor="@color/general_text_color" />
 
-        <androidx.viewpager2.widget.ViewPager2
-            android:id="@+id/vp2_home"
+        <cc.kafuu.bilidownload.feature.viewbinding.view.common.DirectionLockLayout
             android:layout_width="0dp"
             android:layout_height="0dp"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toBottomOf="@+id/tl_page_selector" />
+            app:layout_constraintTop_toBottomOf="@+id/tl_page_selector">
+
+            <androidx.viewpager2.widget.ViewPager2
+                android:id="@+id/vp2_home"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+        </cc.kafuu.bilidownload.feature.viewbinding.view.common.DirectionLockLayout>
 
     </androidx.constraintlayout.widget.ConstraintLayout>
 </layout>
