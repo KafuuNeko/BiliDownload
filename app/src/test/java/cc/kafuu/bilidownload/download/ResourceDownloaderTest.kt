@@ -206,34 +206,121 @@ class ResourceDownloaderTest {
     }
 
     @Test
-    fun forbiddenPrimary_usesBackupBeforeRefreshing() = runBlocking {
+    fun forbiddenPrimary_usesBackupAfterBoundedRangeFails() = runBlocking {
         DownloadTestServer { response(code = 403) }.use { primary ->
             DownloadTestServer { response(body = "backup") }.use { backup ->
                 download(
                     urls = listOf(primary.url, backup.url),
                     refresh = { error("Unexpected refresh") })
                 assertEquals("backup", output.readText())
-                assertEquals(1, primary.requests.size)
+                assertEquals(
+                    listOf(null, "bytes=0-4194303"),
+                    primary.requests.map { it.headers["range"] })
+                assertNull(backup.requests.single().headers["range"])
             }
+        }
+    }
+
+    @Test
+    fun rangeRequired_downloadsAllPartialResponsesOnOriginalSource() = runBlocking {
+        val media = "abcdefgh"
+        DownloadTestServer { request ->
+            val range = request.headers["range"]
+                ?: return@DownloadTestServer response(code = 567, body = "server error")
+            // 节点可以返回比请求更短的区间，正常分块数量可以超过重试预算。
+            val offset = range.substringAfter('=').substringBefore('-').toInt()
+            response(
+                body = media[offset].toString(),
+                code = 206,
+                headers = etag + "Content-Range: bytes $offset-$offset/${media.length}\r\n"
+            )
+        }.use { server ->
+            download(urls = listOf(server.url), refresh = { error("Unexpected refresh") })
+            assertEquals(media, output.readText())
+            assertEquals(
+                listOf(null, "bytes=0-4194303") + (1..7).map { "bytes=$it-7" },
+                server.requests.map { it.headers["range"] }
+            )
+            assertEquals(567, retries.single().failure.httpCode)
+        }
+    }
+
+    @Test
+    fun openEndedRangeRejected_resumesAtActualOffsetAfterInterruptedChunk() = runBlocking {
+        DownloadTestServer { request ->
+            when (request.headers["range"]) {
+                "bytes=4-" -> response(code = 403)
+                "bytes=4-7" -> response(
+                    body = "ef",
+                    code = 206,
+                    length = 4,
+                    headers = etag + "Content-Range: bytes 4-7/8\r\n"
+                )
+
+                else -> response(
+                    body = "gh",
+                    code = 206,
+                    headers = etag + "Content-Range: bytes 6-7/8\r\n"
+                )
+            }
+        }.use { server ->
+            seed(url = server.url)
+            download(urls = listOf(server.url), refresh = { error("Unexpected refresh") })
+            assertEquals("abcdefgh", output.readText())
+            assertEquals(
+                listOf("bytes=4-", "bytes=4-7", "bytes=6-7"),
+                server.requests.map { it.headers["range"] })
+            assertTrue(server.requests.all { it.headers["if-range"] == "\"version-one\"" })
+            assertEquals(403, retries.first().failure.httpCode)
+        }
+    }
+
+    @Test
+    fun boundedRange_oversizedBodyKeepsPreviousPrefixForRetry() = runBlocking {
+        val attempts = AtomicInteger()
+        DownloadTestServer { request ->
+            when (request.headers["range"]) {
+                "bytes=4-" -> response(code = 403)
+                "bytes=4-7" -> if (attempts.getAndIncrement() == 0) {
+                    response(
+                        body = "wrong",
+                        code = 206,
+                        length = null,
+                        headers = etag + "Content-Range: bytes 4-7/8\r\n"
+                    )
+                } else {
+                    response(
+                        body = "efgh",
+                        code = 206,
+                        headers = etag + "Content-Range: bytes 4-7/8\r\n"
+                    )
+                }
+
+                else -> response(code = 400)
+            }
+        }.use { server ->
+            seed(url = server.url)
+            download(urls = listOf(server.url), refresh = { error("Unexpected refresh") })
+            assertEquals("abcdefgh", output.readText())
+            assertEquals(
+                listOf("bytes=4-", "bytes=4-7", "bytes=4-7"),
+                server.requests.map { it.headers["range"] })
+            assertEquals(DownloadFailure.Kind.INVALID_RESPONSE, retries.last().failure.kind)
         }
     }
 
     /** CDN 未注册的 5xx 仍属于服务端失败，应轮换备用源且不能把错误正文当作成品。 */
     @Test
     fun unrecognizedServerError_usesBackupBeforeRefreshing() = runBlocking {
-        for (code in listOf(567, 599)) {
-            output.delete()
-            retries.clear()
-            DownloadTestServer { response(body = "server error", code = code) }.use { primary ->
-                DownloadTestServer { response(body = "verified backup") }.use { backup ->
-                    download(
-                        urls = listOf(primary.url, backup.url),
-                        refresh = { error("Unexpected refresh") })
-                    assertEquals("verified backup", output.readText())
-                    assertEquals(1, primary.requests.size)
-                    assertEquals(1, backup.requests.size)
-                    assertEquals(code, retries.single().failure.httpCode)
-                }
+        DownloadTestServer { response(body = "server error", code = 599) }.use { primary ->
+            DownloadTestServer { response(body = "verified backup") }.use { backup ->
+                download(
+                    urls = listOf(primary.url, backup.url),
+                    refresh = { error("Unexpected refresh") })
+                assertEquals("verified backup", output.readText())
+                assertEquals(1, primary.requests.size)
+                assertEquals(1, backup.requests.size)
+                assertEquals(599, retries.single().failure.httpCode)
             }
         }
     }
@@ -464,7 +551,7 @@ class ResourceDownloaderTest {
                 refreshing.await()
                 job.cancelAndJoin()
             }
-            assertEquals(1, server.requests.size)
+            assertEquals(2, server.requests.size)
             assertFalse(output.exists())
         }
     }

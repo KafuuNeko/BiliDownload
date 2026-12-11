@@ -56,6 +56,7 @@ internal class ResourceDownloader(
                     url = sources.current(),
                     cache = cache,
                     checkpoint = checkpoint,
+                    useBoundedRange = sources.useBoundedRange,
                     onProgress = onProgress
                 )
                 currentCoroutineContext().ensureActive()
@@ -80,46 +81,70 @@ internal class ResourceDownloader(
         }
     }
 
-    /** 校验缓存身份后请求资源；换源缺少强校验标识时从头下载，绝不盲目跨源拼接。 */
+    /** 校验缓存身份后下载资源。有界 Range 逐块推进，整条流完成后才返回。 */
     private suspend fun transfer(
         url: String,
         cache: File,
         checkpoint: DownloadCheckpoint,
+        useBoundedRange: Boolean,
         onProgress: (Long, Long) -> Unit
     ) {
         val key = DownloadCheckpoint.sourceKey(url = url)
         var identity = checkpoint.read()
+        // 换源缺少强校验标识时从头下载，避免拼接无法确认身份的缓存。
         if (cache.length() > 0 && (identity == null ||
                 (identity.sourceKey != key && identity.etag == null))
         ) {
             checkpoint.reset()
             identity = null
         }
-        val offset = cache.length()
-        val request = buildRequest(url).newBuilder().header("Accept-Encoding", "identity").apply {
-            if (offset > 0) {
-                header("Range", "bytes=$offset-")
-                identity?.etag?.let { header("If-Range", it) }
-            }
-        }.build()
-        // 网络调用和正文读取共享取消监听；文件 IO 在独立的 storage 边界内分类。
-        client.newCall(request).consumeResponse { response ->
-            val plan = responsePlan(
-                response = response,
-                offset = offset,
-                previous = identity,
-                checkpoint = checkpoint
-            )
-            if (!plan.append) checkpoint.reset()
-            checkpoint.write(
-                identity = DownloadCheckpoint.Identity(
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            // 每次从实际写入位置继续，服务器可能只返回所请求区间的一部分。
+            val offset = cache.length()
+            val rangeEndInclusive = if (useBoundedRange) {
+                boundedRangeEnd(offset = offset, total = identity?.total)
+            } else null
+            val request =
+                buildRequest(url).newBuilder().header("Accept-Encoding", "identity").apply {
+                    if (rangeEndInclusive != null || offset > 0) {
+                        header("Range", "bytes=$offset-${rangeEndInclusive?.toString().orEmpty()}")
+                        if (offset > 0) identity?.etag?.let { header("If-Range", it) }
+                    }
+                }.build()
+            // 每块的请求与正文读取共享取消监听，响应通过后才可更新缓存身份。
+            val complete = client.newCall(request).consumeResponse { response ->
+                val plan = responsePlan(
+                    response = response,
+                    offset = offset,
+                    rangeEndInclusive = rangeEndInclusive,
+                    previous = identity,
+                    checkpoint = checkpoint
+                )
+                if (!plan.append) {
+                    checkpoint.reset()
+                    identity = null
+                }
+                val nextIdentity = DownloadCheckpoint.Identity(
                     sourceKey = key,
                     etag = plan.etag,
                     total = plan.total
                 )
-            )
-            writeBody(response = response, cache = cache, plan = plan, onProgress = onProgress)
+                if (identity != nextIdentity) {
+                    checkpoint.write(identity = nextIdentity)
+                    identity = nextIdentity
+                }
+                writeBody(response = response, cache = cache, plan = plan, onProgress = onProgress)
+                plan.responseEndExclusive == plan.total
+            }
+            if (complete) return
         }
+    }
+
+    /** 只用已写入资源的总长度约束末块，过期或已到末尾的检查点仍由响应校验处理。 */
+    private fun boundedRangeEnd(offset: Long, total: Long?): Long {
+        val limit = if (total != null && offset > 0 && offset < total) total - 1 else Long.MAX_VALUE
+        return offset + minOf(RANGE_CHUNK_BYTES - 1, limit - offset)
     }
 
     /**
@@ -131,6 +156,7 @@ internal class ResourceDownloader(
     private fun responsePlan(
         response: Response,
         offset: Long,
+        rangeEndInclusive: Long?,
         previous: DownloadCheckpoint.Identity?,
         checkpoint: DownloadCheckpoint
     ): ResponsePlan {
@@ -155,10 +181,12 @@ internal class ResourceDownloader(
             encoding != null && !encoding.equals("identity", ignoreCase = true)
         if (hasUnsupportedEncoding) throw invalidResponse()
         val etag = DownloadCheckpoint.strongEtag(value = response.header("ETag"))
+        val contentLength = body.contentLength()
         if (response.code() == 200) return ResponsePlan(
             append = false,
             offset = 0,
-            total = body.contentLength(),
+            responseEndExclusive = contentLength,
+            total = contentLength,
             etag = etag
         )
 
@@ -168,7 +196,8 @@ internal class ResourceDownloader(
         val end = range?.groupValues?.get(2)?.toLongOrNull()
         val total = range?.groupValues?.get(3)?.toLongOrNull()
         if (start != offset || end == null || total == null || end < offset || end >= total ||
-            (body.contentLength() >= 0 && body.contentLength() != end - offset + 1)
+            end > (rangeEndInclusive ?: Long.MAX_VALUE) ||
+            (contentLength >= 0 && contentLength != end - offset + 1)
         ) {
             checkpoint.reset()
             throw invalidResponse()
@@ -180,10 +209,16 @@ internal class ResourceDownloader(
             checkpoint.reset()
             throw invalidResponse()
         }
-        return ResponsePlan(append = offset > 0, offset = offset, total = total, etag = etag)
+        return ResponsePlan(
+            append = offset > 0,
+            offset = offset,
+            responseEndExclusive = end + 1,
+            total = total,
+            etag = etag
+        )
     }
 
-    /** 流式写入并检查总长度；读取异常保留前缀，磁盘错误不进入网络恢复。 */
+    /** 流式写入并检查本次响应长度；读取异常保留前缀，磁盘错误不进入网络恢复。 */
     private suspend fun writeBody(
         response: Response,
         cache: File,
@@ -192,6 +227,7 @@ internal class ResourceDownloader(
     ) {
         val file = storage { RandomAccessFile(cache, "rw") }
         try {
+            // 完整响应可能代表资源已变更，从文件头写入，避免混入旧缓存。
             storage {
                 if (!plan.append) file.setLength(0)
                 file.seek(plan.offset)
@@ -200,16 +236,22 @@ internal class ResourceDownloader(
             onProgress(downloaded, plan.total)
             val input = response.body()?.byteStream() ?: throw invalidResponse()
             val buffer = ByteArray(BUFFER_SIZE)
+            val responseEnd = plan.responseEndExclusive
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val count = input.read(buffer)
                 if (count == -1) break
+                // 正文超出声明范围时回退到本次写入前的位置，保留已验证的历史前缀。
+                if (responseEnd >= 0 && count > responseEnd - downloaded) {
+                    storage { file.setLength(plan.offset) }
+                    throw invalidResponse()
+                }
                 storage { file.write(buffer, 0, count) }
                 downloaded += count
                 onProgress(downloaded, plan.total)
             }
             // 未知长度只能以正常 EOF 为边界；空文件永远不能作为可用媒体交付。
-            if (downloaded == 0L || (plan.total >= 0 && downloaded != plan.total)) {
+            if (downloaded == 0L || (responseEnd >= 0 && downloaded != responseEnd)) {
                 throw invalidResponse()
             }
         } finally {
@@ -255,21 +297,26 @@ internal class ResourceDownloader(
         failure = DownloadFailure(kind = DownloadFailure.Kind.INVALID_RESPONSE), retryable = true
     )
 
+    /** 单次响应的结束偏移与完整流长度。两者均为 -1 时表示长度未知的完整响应。 */
     private data class ResponsePlan(
         val append: Boolean,
         val offset: Long,
+        val responseEndExclusive: Long,
         val total: Long,
         val etag: String?
     )
 
-    /** 单次资源调用的候选游标，HTTP 错误直接换源，网络中断先在原源续传一次。 */
+    /** 记录候选位置及各源的下载方式，协调同源重试、切源和一次地址刷新。 */
     private class Sources(urls: List<String>) {
         private var candidates = urls.distinct()
+        private val boundedRangeUrls = mutableSetOf<String>()
         private var index = 0
         private var failures = 0
         private var refreshed = false
         var needsRefresh = false
             private set
+        val useBoundedRange: Boolean
+            get() = candidates.getOrNull(index) in boundedRangeUrls
 
         /** 空候选集合是明确的资源不可用，不能在恢复循环内空转。 */
         fun current(): String =
@@ -277,8 +324,15 @@ internal class ResourceDownloader(
                 failure = DownloadFailure(kind = DownloadFailure.Kind.SOURCE_UNAVAILABLE)
             )
 
-        /** 原源恢复失败后推进候选，完整轮换结束时最多安排一次刷新。 */
+        /** 403 或 567 先在原源尝试有界 Range，原源恢复失败后再推进候选。 */
         fun failed(error: ResourceDownloadException) {
+            val url = candidates.getOrNull(index)
+            val canSwitchToBoundedRange = error.failure.kind == DownloadFailure.Kind.HTTP &&
+                error.failure.httpCode in RANGE_FALLBACK_HTTP_CODES
+            if (canSwitchToBoundedRange && url != null && boundedRangeUrls.add(url)) {
+                failures = 0
+                return
+            }
             if (++failures < 2 && error.failure.kind in setOf(
                     DownloadFailure.Kind.NETWORK, DownloadFailure.Kind.INVALID_RESPONSE
                 )
@@ -307,7 +361,9 @@ internal class ResourceDownloader(
 
     companion object {
         private const val BUFFER_SIZE = 128 * 1024
+        private const val RANGE_CHUNK_BYTES = 4L * 1024 * 1024
         private val CONTENT_RANGE = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)")
         private val RETRYABLE_HTTP_CODES = setOf(403, 404, 408, 429)
+        private val RANGE_FALLBACK_HTTP_CODES = setOf(403, 567)
     }
 }
