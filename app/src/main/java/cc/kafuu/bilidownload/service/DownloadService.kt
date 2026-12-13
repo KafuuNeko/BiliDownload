@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import cc.kafuu.bilidownload.R
 import cc.kafuu.bilidownload.common.constant.DashType
 import cc.kafuu.bilidownload.common.constant.DownloadResourceType
 import cc.kafuu.bilidownload.common.download.DownloadFailure
@@ -249,18 +250,13 @@ class DownloadService : Service() {
             true
         }
 
-    /** 获取详情失败时只清理尚未建立有效信息的新任务，不重置或删除失败任务缓存。 */
+    /** 详情请求失败由恢复入口统一标记为下载失败，保留准备阶段已经提交的任务和 DASH 选择。 */
     private suspend fun doSaveVideoDetails(task: DownloadTaskEntity) {
         NetworkManager.biliVideoRepository.syncRequestVideoDetail(bvid = task.biliBvid) { responseCode, returnCode, message ->
             mDownloadNotification.notificationGetVideoDetailsFailed(
                 task = task,
                 responseCode = responseCode, returnCode = returnCode, message = message
             )
-            // 如果无法获取视频详情，且这个任务还在准备阶段则直接删除任务
-            // 因为没有对应获取视频详情失败的STATUS（也不需要）
-            if (task.status == TaskStatus.PREPARE.code) {
-                mServiceScope.launch { DownloadRepository.deleteDownloadTask(taskId = task.id) }
-            }
             Log.e(TAG, "Task [T${task.id}] details failed, http=$responseCode, code=$returnCode")
         }?.let {
             // 更新数据库中的视频信息
@@ -273,8 +269,9 @@ class DownloadService : Service() {
         task: DownloadTaskEntity,
         phase: DownloadTaskRecoveryUseCase.Phase
     ) {
-        if (DownloadRepository.getDownloadTaskByTaskId(id = task.id) == null) return
-        DownloadRepository.update(downloadTask = task.apply { status = phase.failureStatus.code })
+        val current = DownloadRepository.getDownloadTaskByTaskId(id = task.id) ?: return
+        if (DownloadTaskRecoveryUseCase.phaseFor(status = current.status) != phase) return
+        DownloadRepository.update(downloadTask = current.copy(status = phase.failureStatus.code))
         when (phase) {
             DownloadTaskRecoveryUseCase.Phase.DOWNLOAD -> mDownloadNotification.notificationDownloadFailed(
                 task = task,
@@ -545,11 +542,17 @@ class DownloadService : Service() {
         DownloadRepository.update(downloadTask = task.apply {
             status = TaskStatus.PUBLISH_FAILED.code
         })
-        val failureSummary = result.failures.joinToString { failure ->
-            "resource ${failure.resourceId}: ${failure.reason}"
+        val failedIds = result.failures.map { it.resourceId }
+        Log.e(
+            TAG,
+            "Task [T${task.id}] publishing failed, resources=$failedIds, output=${result.hasOutput}"
+        )
+        val reason = if (result.failures.isEmpty()) {
+            getString(R.string.publish_output_missing)
+        } else {
+            getString(R.string.publish_resource_failed)
         }
-        Log.e(TAG, "Task [T${task.id}] publishing failed: $failureSummary")
-        mDownloadNotification.notificationPublishFailed(task = task, reason = failureSummary)
+        mDownloadNotification.notificationPublishFailed(task = task, reason = reason)
     }
 
     /**

@@ -73,12 +73,15 @@ object ResourceStorage {
             }
 
             val source = File(resource.file)
-            if (!source.isFile) {
-                resolveStoredResource(resource)?.let { published ->
+            // 用户可在重试前移动或截断文件。仅当检查点仍指向有效副本时才能跳过复制。
+            val usableSource = source.isFile && source.canRead() &&
+                matchesSize(resource = resource, bytes = source.length())
+            if (!usableSource) {
+                resolveStoredResource(resource = resource)?.let { published ->
                     if (published != resource) persistCheckpoint(published)
                     return@withContext published
                 }
-                throw IOException("Resource file does not exist: ${source.absolutePath}")
+                throw IOException("Resource missing or incomplete")
             }
 
             if (isPublicResourceFile(source)) {
@@ -398,6 +401,10 @@ object ResourceStorage {
         }
     }
 
+    /** 对已记录大小的资源要求精确匹配，历史未知大小记录也必须有实际内容。 */
+    private fun matchesSize(resource: DownloadResourceEntity, bytes: Long): Boolean =
+        bytes > 0 && (resource.storageSizeBytes <= 0 || resource.storageSizeBytes == bytes)
+
     /**
      * 当私有源文件缺失时，尝试从已保存的公共 URI 恢复完整资源记录。
      *
@@ -406,7 +413,8 @@ object ResourceStorage {
     private suspend fun resolveStoredResource(
         resource: DownloadResourceEntity
     ): DownloadResourceEntity? {
-        val uri = parseAccessibleContentUri(resource.contentUri) ?: return null
+        val uri =
+            resource.contentUri?.let(Uri::parse)?.takeIf { it.scheme == "content" } ?: return null
         val entry = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             queryMediaStoreEntry(uri)
         } else {
@@ -415,10 +423,14 @@ object ResourceStorage {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (entry == null || entry.isPending)) {
             return null
         }
+        // 元数据可能滞后，实际打开并优先使用描述符的长度，同时确认仍有读取权限。
+        val size = CommonLibs.requireContext().contentResolver.openAssetFileDescriptor(uri, "r")
+            ?.use { it.length.takeIf { length -> length >= 0 } ?: entry?.size } ?: return null
+        if (!matchesSize(resource = resource, bytes = size)) return null
         return resource.copy(
             file = entry?.path ?: resource.file,
             contentUri = uri.toString(),
-            storageSizeBytes = entry?.size?.takeIf { it >= 0L } ?: resource.storageSizeBytes
+            storageSizeBytes = size
         )
     }
 

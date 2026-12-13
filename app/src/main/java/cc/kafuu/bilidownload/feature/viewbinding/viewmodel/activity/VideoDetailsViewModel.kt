@@ -3,6 +3,7 @@ package cc.kafuu.bilidownload.feature.viewbinding.viewmodel.activity
 import android.net.Uri
 import android.widget.Toast
 import androidx.lifecycle.MutableLiveData
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import cc.kafuu.bilidownload.R
 import cc.kafuu.bilidownload.common.CommonLibs
@@ -10,6 +11,7 @@ import cc.kafuu.bilidownload.common.constant.DashType
 import cc.kafuu.bilidownload.common.core.viewbinding.CoreViewModel
 import cc.kafuu.bilidownload.common.download.BatchDownloadUseCase
 import cc.kafuu.bilidownload.common.download.BatchDownloadResolver
+import cc.kafuu.bilidownload.common.download.ResourceDownloadException
 import cc.kafuu.bilidownload.common.ext.limit
 import cc.kafuu.bilidownload.common.ext.liveData
 import cc.kafuu.bilidownload.common.manager.AccountManager
@@ -26,7 +28,6 @@ import cc.kafuu.bilidownload.common.model.bili.BiliVideoModel
 import cc.kafuu.bilidownload.common.model.bili.BiliVideoPartModel
 import cc.kafuu.bilidownload.common.model.bili.VideoStats
 import cc.kafuu.bilidownload.common.network.IServerCallback
-import cc.kafuu.bilidownload.common.network.NetworkConfig
 import cc.kafuu.bilidownload.common.network.manager.NetworkManager
 import cc.kafuu.bilidownload.common.network.model.BiliXmlDanmaku
 import cc.kafuu.bilidownload.common.network.model.BiliPlayStreamDash
@@ -35,8 +36,9 @@ import cc.kafuu.bilidownload.common.network.model.BiliSeasonData
 import cc.kafuu.bilidownload.common.network.model.BiliVideoData
 import cc.kafuu.bilidownload.common.network.model.BiliSubtitleListContainer
 import cc.kafuu.bilidownload.common.network.model.BccSubtitle
-import cc.kafuu.bilidownload.common.notes.NotesPdfGenerator
+import cc.kafuu.bilidownload.common.notes.NotesExport
 import cc.kafuu.bilidownload.common.utils.DanmakuExportUtils
+import cc.kafuu.bilidownload.common.utils.DownloadFeedbackText
 import cc.kafuu.bilidownload.common.utils.DownloadFileNameUtils
 import cc.kafuu.bilidownload.common.utils.SubtitleExportUtils
 import cc.kafuu.bilidownload.common.utils.TimeUtils
@@ -46,15 +48,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import okhttp3.Request
-import java.io.File
+import java.io.Serializable
+import java.util.UUID
 import kotlin.coroutines.resume
 
 /** 管理视频详情、分 P 选择与页面内批量建任务；已入队任务由下载服务继续执行。 */
-class VideoDetailsViewModel(
+class VideoDetailsViewModel @JvmOverloads constructor(
+    savedStateHandle: SavedStateHandle,
     private val mBatchDownloadUseCase: BatchDownloadUseCase = BatchDownloadUseCase(),
 ) : CoreViewModel() {
     companion object {
@@ -80,15 +84,23 @@ class VideoDetailsViewModel(
 
         class ExportSubtitleAction(val bccSubtitle: BccSubtitle) : ViewAction()
 
-        class ShowGenerateNotesConfirmAction(
-            val part: BiliVideoPartModel
-        ) : ViewAction()
-
-        class ExportNotesAction(
-            val pdfFile: File,
-            val fileName: String
-        ) : ViewAction()
     }
+
+    /** 保存到系统状态的只有本次缓存标识、建议文件名和提示信息，不持有页面或 PDF 内容。 */
+    data class PendingNotes(
+        val id: UUID,
+        val fileName: String,
+        val durationMismatch: Boolean,
+        val imageCount: Int,
+        val failedFrameCount: Int,
+        val choosingDestination: Boolean = false
+    ) : Serializable
+
+    private val mPendingNotes = savedStateHandle.getLiveData<PendingNotes?>("pending_notes", null)
+    val pendingNotes = mPendingNotes.liveData()
+    private val mNotesConfirmation = MutableLiveData<BiliVideoPartModel?>()
+    val notesConfirmation = mNotesConfirmation.liveData()
+    private var mNotesJob: Job? = null
 
     private val mLoadingStatusLiveData = MutableLiveData(LoadingStatus.waitStatus())
     val loadingStatusLiveData = mLoadingStatusLiveData.liveData()
@@ -801,7 +813,8 @@ class VideoDetailsViewModel(
             NetworkManager.biliVideoRepository.requestSubtitleList(
                 cid = part.cid,
                 bvid = part.bvid,
-                callback = callback
+                callback = callback,
+                onRequest = { call -> co.invokeOnCancellation { call.cancel() } }
             )
         }
 
@@ -829,7 +842,9 @@ class VideoDetailsViewModel(
                 }
             }
         }
-        NetworkManager.biliVideoRepository.requestSubtitleData(url = url, callback = callback)
+        val call =
+            NetworkManager.biliVideoRepository.requestSubtitleData(url = url, callback = callback)
+        co.invokeOnCancellation { call.cancel() }
     }
 
     /**
@@ -873,269 +888,126 @@ class VideoDetailsViewModel(
         }
     }
 
-    /**
-     * 生成图文笔记（新增功能）：点击分P上的笔记按钮后先弹确认框。
-     * @param part 视频片段
-     */
+    /** 同一页面一次只生成或导出一份笔记，确认前仍允许用户返回。 */
     fun onGenerateNotes(part: BiliVideoPartModel) {
-        if (AccountManager.accountLiveData.value == null) {
-            popMessage(message = ToastMessageAction(content = CommonLibs.getString(id = R.string.please_login_to_your_account_first)))
-            return
+        when {
+            AccountManager.accountLiveData.value == null ->
+                showNotesMessage(message = CommonLibs.getString(id = R.string.please_login_to_your_account_first))
+
+            mGeneratingNotesPartLiveData.value != null || mPendingNotes.value != null ->
+                showNotesMessage(message = CommonLibs.getString(id = R.string.notes_generating_message))
+
+            mNotesConfirmation.value == null -> mNotesConfirmation.value = part
         }
-        if (mGeneratingNotesPartLiveData.value != null) {
-            popMessage(message = ToastMessageAction(content = CommonLibs.getString(id = R.string.notes_generating_message)))
-            return
-        }
-        sendViewAction(action = ShowGenerateNotesConfirmAction(part = part))
     }
 
-    /**
-     * 确认生成图文笔记（由 Activity 调用）：
-     * 取字幕（优先 zh-CN）→ 下载 720P 视频流到缓存 → 按字幕截图排版生成 PDF → 交 Activity 导出。
-     */
-    fun confirmGenerateNotes(part: BiliVideoPartModel) {
-        viewModelScope.launch {
-            mGeneratingNotesPartLiveData.value = part
-            val context = CommonLibs.requireContext()
-            val videoFile = File(context.cacheDir, "notes_${part.bvid}_${part.cid}.mp4")
+    /** 仅接受当前分集的确认结果。取消或生成失败时清理未交付的 PDF。 */
+    fun onNotesConfirmed(part: BiliVideoPartModel, confirmed: Boolean) {
+        if (mNotesConfirmation.value != part) return
+        mNotesConfirmation.value = null
+        if (!confirmed || mGeneratingNotesPartLiveData.value != null || mPendingNotes.value != null) return
+
+        mGeneratingNotesPartLiveData.value = part
+        mNotesJob = viewModelScope.launch {
+            val id = UUID.randomUUID()
+            val export = NotesExport(context = CommonLibs.requireContext(), id = id)
+            var handedOff = false
             try {
-                // 1. 请求字幕列表并选定字幕（与下载字幕相同的规则）
-                val container = requestSubtitleList(part = part)
-                if (container is ResultWrapper.Error) {
-                    popMessage(
-                        message = ToastMessageAction(
-                            content = container.error,
-                            duration = Toast.LENGTH_SHORT
-                        )
-                    )
-                    return@launch
-                }
-                val subtitles = (container as ResultWrapper.Success).value.data?.subtitle?.subtitles
-                if (subtitles.isNullOrEmpty()) {
-                    popMessage(
-                        message = ToastMessageAction(
-                            content = CommonLibs.getString(id = R.string.subtitle_no_subtitle_message),
-                            duration = Toast.LENGTH_SHORT
-                        )
-                    )
-                    return@launch
-                }
-                val targetSubtitle = subtitles.find { it.lan == "zh-CN" } ?: subtitles.first()
-                val bccSubtitle = when (val result = requestBccSubtitleData(url = targetSubtitle.subtitleUrl)) {
-                    is ResultWrapper.Error -> {
-                        popMessage(
-                            message = ToastMessageAction(
-                                content = result.error,
-                                duration = Toast.LENGTH_SHORT
-                            )
-                        )
-                        return@launch
-                    }
-
-                    is ResultWrapper.Success -> result.value
-                }
-                if (bccSubtitle.body.isNullOrEmpty()) {
-                    popMessage(
-                        message = ToastMessageAction(
-                            content = CommonLibs.getString(id = R.string.subtitle_no_subtitle_message),
-                            duration = Toast.LENGTH_SHORT
-                        )
-                    )
-                    return@launch
+                val subtitle = loadNotesSubtitle(part = part) ?: return@launch
+                val result = withContext(Dispatchers.IO) {
+                    export.generate(part = part, subtitle = subtitle)
                 }
 
-                // 2. 取 DASH 流并挑一条 720P 视频流（只用来截图，生成后即删）
-                val dash = when (val result = loadPartDash(item = part)) {
-                    is ResultWrapper.Error -> {
-                        popMessage(
-                            message = ToastMessageAction(
-                                content = result.error,
-                                duration = Toast.LENGTH_SHORT
-                            )
-                        )
-                        return@launch
-                    }
-
-                    is ResultWrapper.Success -> result.value
-                }
-                val videoStream = selectNotesVideoStream(dash = dash)
-                if (videoStream == null) {
-                    popMessage(
-                        message = ToastMessageAction(
-                            content = CommonLibs.getString(
-                                id = R.string.notes_generate_failed_detail_message,
-                                args = arrayOf("no video stream")
-                            ),
-                            duration = Toast.LENGTH_SHORT
-                        )
-                    )
-                    return@launch
-                }
-
-                // 3. 下载 720P 流并生成 PDF（耗时操作，切 IO 线程）
-                var durationMismatch = false
-                var downloadError: String? = null
-                val pdfFile = withContext(Dispatchers.IO) {
-                    val error = downloadStreamToFile(
-                        urls = videoStream.getStreamUrls(),
-                        outFile = videoFile
-                    )
-                    if (error != null) {
-                        downloadError = error
-                        return@withContext null
-                    }
-                    val outFile = File(
-                        context.cacheDir,
-                        DownloadFileNameUtils.sanitizeFileName(fileName = "${part.name}.pdf")
-                    )
-                    val result = NotesPdfGenerator.generate(
-                        context = context,
-                        title = part.name,
-                        subtitle = bccSubtitle,
-                        videoFile = videoFile,
-                        outFile = outFile
-                    )
-                    durationMismatch = result.durationMismatch
-                    outFile
-                }
-                if (pdfFile == null) {
-                    popMessage(
-                        message = ToastMessageAction(
-                            content = CommonLibs.getString(
-                                id = R.string.notes_generate_failed_detail_message,
-                                args = arrayOf("download: ${downloadError ?: "unknown"}")
-                            ),
-                            duration = Toast.LENGTH_LONG
-                        )
-                    )
-                    return@launch
-                }
-                if (durationMismatch) {
-                    popMessage(
-                        message = ToastMessageAction(
-                            content = CommonLibs.getString(id = R.string.notes_duration_mismatch_message),
-                            duration = Toast.LENGTH_LONG
-                        )
-                    )
-                }
-                sendViewAction(action = ExportNotesAction(pdfFile = pdfFile, fileName = pdfFile.name))
-            } catch (e: Exception) {
-                e.printStackTrace()
-                popMessage(
-                    message = ToastMessageAction(
-                        content = CommonLibs.getString(
-                            id = R.string.notes_generate_exception_message,
-                            args = arrayOf(e.message ?: "")
-                        ), duration = Toast.LENGTH_SHORT
-                    )
+                // 提示和导出共用一份可重放状态，避免连续 postValue 合并掉时长或缺帧警告。
+                val fileName = DownloadFileNameUtils.sanitizeFileName(fileName = "${part.name}.pdf")
+                mPendingNotes.value = PendingNotes(
+                    id = id, fileName = fileName, durationMismatch = result.durationMismatch,
+                    imageCount = result.imageCount, failedFrameCount = result.failedFrameCount
                 )
+                handedOff = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: ResourceDownloadException) {
+                showNotesMessage(message = DownloadFeedbackText.failure(value = error.failure))
+            } catch (_: Exception) {
+                showNotesMessage(message = CommonLibs.getString(id = R.string.notes_generate_failed_message))
             } finally {
+                // 取消后从 IO 返回可能再次抛出取消异常，先释放页面状态才能继续发起下一次生成。
                 mGeneratingNotesPartLiveData.value = null
-                videoFile.delete()
+                if (!handedOff) withContext(NonCancellable + Dispatchers.IO) { export.discard() }
             }
         }
     }
 
-    /**
-     * 为生成笔记挑流，按推荐程度排序（截图用途：稳和清楚优先于省流量）：
-     * 1. 清晰度：优先向上选——有 720P 或更高的，选其中最低的一档（720P 本身最优先，
-     *    其次 900P/1080P 等，避免动辄 4K）；全部低于 720P 时才选最高的一档；
-     * 2. 编码：AVC > HEVC > AV1（AVC 解码最稳最快，HEVC 次之，AV1 最吃性能）；
-     * 3. 同清晰度同编码时选码率更高的一条，截图里的文字更清楚。
-     */
-    private fun selectNotesVideoStream(dash: BiliPlayStreamDash): BiliPlayStreamResource? {
-        val videos = dash.video.orEmpty()
-        if (videos.isEmpty()) return null
-        fun codecRank(resource: BiliPlayStreamResource): Int = when {
-            resource.codecs.startsWith("avc1") || resource.codecId == 7L -> 0
-            resource.codecs.startsWith("hev1") || resource.codecs.startsWith("hvc1") ||
-                resource.codecId == 12L -> 1
-
-            resource.codecs.startsWith("av01") || resource.codecId == 13L -> 2
-            else -> 3
+    /** 按原字幕语言偏好加载，空字幕和接口失败均在下载视频前结束。 */
+    private suspend fun loadNotesSubtitle(part: BiliVideoPartModel): BccSubtitle? {
+        val list = when (val result = requestSubtitleList(part = part)) {
+            is ResultWrapper.Success -> result.value.data?.subtitle?.subtitles.orEmpty()
+            is ResultWrapper.Error -> {
+                showNotesMessage(message = result.error)
+                return null
+            }
         }
-        val comparator = compareBy<BiliPlayStreamResource>(
-            // 先分档：>=720 的一档优先于 <720 的一档
-            { if (it.height >= 720) 0 else 1 },
-            // 档内排序：>=720 档选高度最小的（最接近 720 的更高清），<720 档选高度最大的（最清楚的一档）
-            { if (it.height >= 720) it.height else -it.height },
-            { codecRank(resource = it) }
-        ).thenByDescending { it.bandwidth }
-        return videos.minWithOrNull(comparator)
+        val selected = list.find { it.lan == "zh-CN" } ?: list.firstOrNull()
+        if (selected == null) {
+            showNotesMessage(message = CommonLibs.getString(id = R.string.subtitle_no_subtitle_message))
+            return null
+        }
+
+        // 空行无法提供截图时间点，和没有字幕一样在视频下载前返回。
+        val subtitle = when (val result = requestBccSubtitleData(url = selected.subtitleUrl)) {
+            is ResultWrapper.Success -> result.value
+            is ResultWrapper.Error -> {
+                showNotesMessage(message = result.error)
+                return null
+            }
+        }
+        if (subtitle.body.orEmpty().none { it.content.isNotBlank() }) {
+            showNotesMessage(message = CommonLibs.getString(id = R.string.subtitle_no_subtitle_message))
+            return null
+        }
+        return subtitle
     }
 
-    /**
-     * 把视频流下载到本地文件：候选地址（主地址+备用地址）逐个尝试，
-     * 请求头与 Cookie 和 App 正常下载视频时完全一致（见 DownloadManager.buildRequest），
-     * 避免被 B 站 CDN 拒绝。阻塞方法，须在 IO 线程调用。
-     *
-     * @return 成功返回 null，失败返回失败原因（HTTP 状态码或异常信息），用于提示与排查。
-     */
-    private fun downloadStreamToFile(urls: List<String>, outFile: File): String? {
-        var lastError = "no stream url"
-        for (url in urls) {
-            val error: String? = runCatching {
-                val request = Request.Builder()
-                    .url(url)
-                    .apply {
-                        NetworkConfig.DOWNLOAD_HEADERS.forEach { (key, value) ->
-                            header(key, value)
-                        }
-                        AccountManager.cookiesLiveData.value?.let { header("Cookie", it) }
-                    }
-                    .build()
-                NetworkManager.downloadClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use "HTTP ${response.code()}"
-                    val body = response.body() ?: return@use "empty response"
-                    outFile.outputStream().use { output -> body.byteStream().copyTo(output) }
-                    if (outFile.length() > 0) null else "empty file"
-                }
-            }.getOrElse { it.message ?: it.javaClass.simpleName }
-            if (error == null) return null
-            lastError = error
+    /** 点生成中的取消按钮只停止本分集的工作，已经打开的选择器由系统回调接管。 */
+    fun cancelGeneratingNotes(part: BiliVideoPartModel) {
+        if (mGeneratingNotesPartLiveData.value == part && mPendingNotes.value == null) {
+            mNotesJob?.cancel()
         }
-        return lastError
     }
 
-    /**
-     * 将生成的笔记 PDF 导出到用户选择的 URI，导出后删除缓存文件。
-     */
-    fun exportNotesToUri(uri: Uri, pdfFile: File) {
+    /** 启动选择器前认领请求。重建的宿主只等待系统结果，不会再次弹窗。 */
+    fun beginNotesExport(request: PendingNotes): Boolean {
+        if (request.choosingDestination || mPendingNotes.value != request) return false
+        mPendingNotes.value = request.copy(choosingDestination = true)
+        return true
+    }
+
+    /** 确认框取消、系统返回或启动失败均结束本次等待。成功返回却缺少缓存时必须反馈失败。 */
+    fun finishNotesExport(uri: Uri?, cancelled: Boolean) {
+        val request = mPendingNotes.value
+        if (request == null) {
+            if (!cancelled) showNotesMessage(message = CommonLibs.getString(id = R.string.notes_export_failed_message))
+            return
+        }
+        // 在挂起复制前消费当前标识，迟到回调不能重复写入同一份笔记。
+        mPendingNotes.value = null
         viewModelScope.launch {
+            val export = NotesExport(context = CommonLibs.requireContext(), id = request.id)
             try {
-                val context = CommonLibs.requireContext()
-                val success = withContext(Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { outputStream ->
-                        pdfFile.inputStream().use { input -> input.copyTo(outputStream) }
-                        true
-                    } ?: false
-                }
-                popMessage(
-                    message = ToastMessageAction(
-                        content = CommonLibs.getString(
-                            id = if (success) {
-                                R.string.notes_export_success_message
-                            } else {
-                                R.string.notes_export_failed_message
-                            }
-                        ),
-                        duration = Toast.LENGTH_SHORT
-                    )
-                )
-            } catch (e: Exception) {
-                e.printStackTrace()
-                popMessage(
-                    message = ToastMessageAction(
-                        content = CommonLibs.getString(
-                            id = R.string.notes_export_exception_message,
-                            args = arrayOf(e.message ?: "")
-                        ), duration = Toast.LENGTH_SHORT
-                    )
-                )
+                if (cancelled) return@launch
+                val success = uri != null && withContext(Dispatchers.IO) { export.save(uri = uri) }
+                val messageId =
+                    if (success) R.string.notes_export_success_message else R.string.notes_export_failed_message
+                showNotesMessage(message = CommonLibs.getString(id = messageId))
             } finally {
-                pdfFile.delete()
+                withContext(NonCancellable + Dispatchers.IO) { export.discard() }
             }
         }
+    }
+
+    private fun showNotesMessage(message: String) {
+        popMessage(message = ToastMessageAction(content = message, duration = Toast.LENGTH_LONG))
     }
 
     /**

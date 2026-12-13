@@ -58,6 +58,7 @@ object DownloadManager {
     private const val TAG = "DownloadManager"
     private const val PROGRESS_INTERVAL_MS = 500L
     private const val MAX_CONCURRENT_TASKS = 3
+    private val RETRYABLE_DASH_HTTP_CODES = setOf(408, 429, 500, 502, 503, 504)
 
     private val mCoroutineScope by lazy { CoroutineScope(Dispatchers.Default + SupervisorJob()) }
 
@@ -305,9 +306,11 @@ object DownloadManager {
             DownloadSourceMode.AUTO_PROBE -> selector.rank(candidates)
             DownloadSourceMode.CUSTOM_HOST -> {
                 val host = normalizeCustomHost(AppModel.downloadSourceCustomHost)
-                val custom = host?.let { candidates.mapNotNull { url -> url.replaceHost(it) } }.orEmpty()
+                val custom =
+                    host?.let { candidates.mapNotNull { url -> url.replaceHost(it) } }.orEmpty()
                 selector.rank(custom, candidates)
             }
+
             else -> candidates
         }
     }
@@ -317,30 +320,74 @@ object DownloadManager {
         task: DownloadTaskEntity,
         selected: DownloadDashEntity
     ): List<String> {
-        val dash = suspendCancellableCoroutine { continuation ->
+        val dash = requestMediaDash(bvid = task.biliBvid, cid = task.biliCid)
+        // 使用原资源身份重新选择候选，刷新结果不能替换为另一种清晰度或编码。
+        val resource = (dash.video.orEmpty() + dash.getAllAudio()).find {
+            it.id == selected.dashId && it.codecId == selected.codecId
+        } ?: throw ResourceDownloadException(
+            failure = DownloadFailure(kind = DownloadFailure.Kind.SOURCE_UNAVAILABLE)
+        )
+        return resource.selectStreamUrls()
+    }
+
+    /** 普通下载刷新和临时媒体请求共用可取消的播放流查询，失败只传递脱敏状态码。 */
+    internal suspend fun requestMediaDash(bvid: String, cid: Long): BiliPlayStreamDash =
+        suspendCancellableCoroutine { continuation ->
             val call = NetworkManager.biliVideoRepository.requestPlayStreamDash(
-                task.biliBvid, task.biliCid,
-                object : IServerCallback<BiliPlayStreamDash> {
-                    override fun onSuccess(httpCode: Int, code: Int, message: String, data: BiliPlayStreamDash) {
+                bvid = bvid, cid = cid,
+                callback = object : IServerCallback<BiliPlayStreamDash> {
+                    override fun onSuccess(
+                        httpCode: Int,
+                        code: Int,
+                        message: String,
+                        data: BiliPlayStreamDash
+                    ) {
                         if (continuation.isActive) continuation.resume(data)
                     }
 
                     override fun onFailure(httpCode: Int, code: Int, message: String) {
                         if (!continuation.isActive) return
-                        continuation.resumeWithException(ResourceDownloadException(
-                            DownloadFailure(DownloadFailure.Kind.SOURCE_UNAVAILABLE, httpCode),
-                            retryable = httpCode == 0 || httpCode in setOf(408, 429, 500, 502, 503, 504)
-                        ))
+                        val retryable = httpCode == 0 || httpCode in RETRYABLE_DASH_HTTP_CODES
+                        continuation.resumeWithException(
+                            ResourceDownloadException(
+                                failure = DownloadFailure(
+                                    kind = DownloadFailure.Kind.SOURCE_UNAVAILABLE,
+                                    httpCode = httpCode
+                                ),
+                                retryable = retryable
+                            )
+                        )
                     }
                 }
             )
             continuation.invokeOnCancellation { call.cancel() }
         }
-        // 使用原资源身份重新选择候选，刷新结果不能替换为另一种清晰度或编码。
-        val resource = (dash.video.orEmpty() + dash.getAllAudio()).find {
-            it.id == selected.dashId && it.codecId == selected.codecId
-        } ?: throw ResourceDownloadException(DownloadFailure(DownloadFailure.Kind.SOURCE_UNAVAILABLE))
-        return resource.selectStreamUrls()
+
+    /** 临时媒体使用接口返回的主备视频地址，刷新时仍要求相同画质和编码。缓存由调用方统一清理。 */
+    internal suspend fun downloadTemporaryVideo(
+        bvid: String,
+        cid: Long,
+        stream: BiliPlayStreamResource,
+        output: File
+    ) {
+        fun BiliPlayStreamResource.validUrls() =
+            getStreamUrls().filter { HttpUrl.parse(it) != null }
+
+        ResourceDownloader(
+            client = NetworkManager.downloadClient,
+            buildRequest = ::buildRequest
+        ).download(
+            urls = stream.validUrls(),
+            cache = File(output.path + ".part"),
+            output = output,
+            refreshUrls = {
+                requestMediaDash(bvid = bvid, cid = cid).video.orEmpty().firstOrNull {
+                    it.id == stream.id && it.codecId == stream.codecId
+                }?.validUrls().orEmpty()
+            },
+            onProgress = { _, _ -> },
+            onRetry = {}
+        )
     }
 
     private fun normalizeCustomHost(host: String): String? {
@@ -423,7 +470,10 @@ object DownloadManager {
                 val failure = (e as? ResourceDownloadException)?.failure
                     ?: DownloadFailure(DownloadFailure.Kind.UNKNOWN)
                 if (e !is CancellationException) {
-                    Log.e(TAG, "Task [G${task.id}] failed: kind=${failure.kind}, http=${failure.httpCode}")
+                    Log.e(
+                        TAG,
+                        "Task [G${task.id}] failed: kind=${failure.kind}, http=${failure.httpCode}"
+                    )
                 }
                 publishSnapshot(runningTask, progressMap, DownloadStatus.FAILURE, true, failure)
             }
@@ -461,9 +511,11 @@ object DownloadManager {
             onRetry = { retry ->
                 progress.retry = retry
                 if (retry != null) {
-                    Log.d(TAG, "Task [G${runningTask.task.id}] retry=${retry.attempt}, " +
-                        "kind=${retry.failure.kind}, http=${retry.failure.httpCode}, " +
-                        "offset=${progress.downloaded.get()}")
+                    Log.d(
+                        TAG, "Task [G${runningTask.task.id}] retry=${retry.attempt}, " +
+                            "kind=${retry.failure.kind}, http=${retry.failure.httpCode}, " +
+                            "offset=${progress.downloaded.get()}"
+                    )
                 }
                 publishSnapshot(runningTask, null, DownloadStatus.EXECUTING, true)
             }
@@ -536,9 +588,15 @@ object DownloadManager {
         val requests: List<ResourceRequest>
     ) {
         val lastProgressEventTime = AtomicLong(0L)
-        @Volatile var job: Job? = null
-        @Volatile var requestedStopStatus: DownloadStatus? = null
-        @Volatile var progressMap: Map<Int, PartProgress>? = null
+
+        @Volatile
+        var job: Job? = null
+
+        @Volatile
+        var requestedStopStatus: DownloadStatus? = null
+
+        @Volatile
+        var progressMap: Map<Int, PartProgress>? = null
     }
 
     /**
@@ -549,6 +607,8 @@ object DownloadManager {
     private class PartProgress {
         val downloaded = AtomicLong(0L)
         val total = AtomicLong(-1L)
-        @Volatile var retry: DownloadRetry? = null
+
+        @Volatile
+        var retry: DownloadRetry? = null
     }
 }

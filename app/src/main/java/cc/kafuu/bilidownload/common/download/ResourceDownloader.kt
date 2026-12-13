@@ -75,7 +75,10 @@ internal class ResourceDownloader(
                         failure = failure.failure
                     )
                 )
-                sources.failed(error = failure)
+                sources.failed(
+                    error = failure,
+                    remainingAttempts = retryPolicy.maxRetries - retry + 1
+                )
                 waitBeforeRetry(waitMillis)
             }
         }
@@ -324,11 +327,14 @@ internal class ResourceDownloader(
                 failure = DownloadFailure(kind = DownloadFailure.Kind.SOURCE_UNAVAILABLE)
             )
 
-        /** 403 或 567 先在原源尝试有界 Range，原源恢复失败后再推进候选。 */
-        fun failed(error: ResourceDownloadException) {
+        /** 剩余次数包含即将发出的请求。先给后续候选和首次刷新各留一次，再尝试同源分块。 */
+        fun failed(error: ResourceDownloadException, remainingAttempts: Int) {
             val url = candidates.getOrNull(index)
+            val remainingSources = candidates.size - index - 1
+            val reservedAttempts = remainingSources + if (refreshed) 0 else 1
             val canSwitchToBoundedRange = error.failure.kind == DownloadFailure.Kind.HTTP &&
-                error.failure.httpCode in RANGE_FALLBACK_HTTP_CODES
+                error.failure.httpCode in RANGE_FALLBACK_HTTP_CODES &&
+                remainingAttempts > reservedAttempts
             if (canSwitchToBoundedRange && url != null && boundedRangeUrls.add(url)) {
                 failures = 0
                 return

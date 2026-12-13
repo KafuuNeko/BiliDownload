@@ -4,6 +4,8 @@ import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import cc.kafuu.bilidownload.common.CommonLibs
 import cc.kafuu.bilidownload.common.constant.DashType
+import cc.kafuu.bilidownload.common.constant.DownloadResourceType
+import cc.kafuu.bilidownload.common.download.ResourceExportUseCase
 import cc.kafuu.bilidownload.common.model.TaskStatus
 import cc.kafuu.bilidownload.common.model.bili.BiliDashModel
 import cc.kafuu.bilidownload.common.room.entity.DownloadTaskEntity
@@ -15,6 +17,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -22,6 +25,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.util.UUID
 
 /** 通过真实 Repository 和 Room 事务验证下载组合去重；仅清理本用例创建的虚构测试记录。 */
@@ -45,14 +49,63 @@ class DownloadTaskCreationTest {
     )
     private val resources get() = listOf(video, audio)
 
-    /** 测试不启动下载服务、不创建媒体文件，清理限定在每个用例独有的稿件前缀内。 */
+    /** 不启动下载服务，清理限定在每个用例独有的稿件前缀内。 */
     @After
     fun cleanUp() = runBlocking {
         database.withTransaction {
             queryTestTasks().forEach { task ->
+                database.downloadResourceDao().deleteTaskByTaskId(taskId = task.id)
                 database.downloadDashDao().deleteTaskByTaskId(taskEntityId = task.id)
                 database.downloadTaskDao().deleteTaskByTaskId(taskEntityId = task.id)
             }
+        }
+    }
+
+    /** 首次同步详情前断网时，失败页和单项详情仍能找到原任务和重试所需的规格。 */
+    @Test
+    fun failedBeforeDetails_remainsVisibleForRetry() = runBlocking {
+        val task = createTask(resources = resources)
+        DownloadRepository.update(downloadTask = task.copy(status = TaskStatus.DOWNLOAD_FAILED.code))
+
+        val failed =
+            DownloadRepository.queryDownloadTasksDetails(status = listOf(TaskStatus.DOWNLOAD_FAILED))
+                .single { it.downloadTask.id == task.id }
+        assertEquals(testBvid, failed.title)
+        assertEquals(PART_CID.toString(), failed.partTitle)
+        assertEquals(
+            failed,
+            database.downloadTaskDao().queryDownloadTaskDetailsByTaskId(entityId = task.id)
+        )
+        assertEquals(2, DownloadRepository.queryDashList(entity = task).size)
+    }
+
+    /** 发布失败后批量导出并删除唯一源文件，手动重试发布不得把空任务标记为成功。 */
+    @Test
+    fun movedOnlyResource_cannotCompletePublishing() = runBlocking {
+        val task = createTask(resources = listOf(video))
+        DownloadRepository.update(downloadTask = task.copy(status = TaskStatus.PUBLISH_FAILED.code))
+        val source = File.createTempFile("export", ".mp4", CommonLibs.requireContext().cacheDir)
+        try {
+            source.writeText("media")
+            val resource = DownloadRepository.registerResource(
+                downloadTaskId = task.id,
+                resourceName = "VIDEO",
+                downloadResourceType = DownloadResourceType.VIDEO,
+                resourceFile = source,
+                mimeType = video.mimeType
+            )
+            // 模拟用户确认导出且目标回读成功，实际执行仓库的文件与记录清理。
+            val exported = ResourceExportUseCase().execute(
+                resource = resource,
+                deleteSourceAfterExport = true
+            ) { true }
+            assertEquals(ResourceExportUseCase.Result.SOURCE_DELETED, exported)
+            assertFalse(source.exists())
+            val result =
+                DownloadRepository.publishResourcesIfNeeded(taskId = task.id, forcePublish = true)
+            assertFalse(result.isSuccess)
+        } finally {
+            source.delete()
         }
     }
 

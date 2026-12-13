@@ -109,13 +109,28 @@
                 android:padding="2dp"
                 android:src="@drawable/ic_description" />
 
-            <ProgressBar
-                style="?android:attr/progressBarStyleSmall"
+            <FrameLayout
                 bindVisible="@{viewModel.generatingNotesPartLiveData == data}"
-                android:layout_width="24dp"
-                android:layout_height="24dp"
-                android:layout_marginEnd="5dp"
-                tools:visibility="gone" />
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/notes_cancel"
+                android:onClick="@{()->viewModel.cancelGeneratingNotes(data)}"
+                tools:visibility="gone">
+
+                <ProgressBar
+                    style="?android:attr/progressBarStyleSmall"
+                    android:layout_width="32dp"
+                    android:layout_height="32dp"
+                    android:layout_gravity="center" />
+
+                <ImageView
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_gravity="center"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_close" />
+            </FrameLayout>
 
             <ImageView
                 bindVisible="@{viewModel.loadingVideoPartLiveData != data &amp;&amp; viewModel.downloadingDanmakuPartLiveData != data &amp;&amp; !viewModel.partSelectionLiveData.enabled}"

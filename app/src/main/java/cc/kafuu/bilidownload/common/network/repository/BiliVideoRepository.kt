@@ -518,12 +518,13 @@ class BiliVideoRepository(
     }
 
     /**
-     * 请求字幕列表
+     * 请求字幕列表。签名完成后通过 [onRequest] 交付实际请求，允许调用方绑定协程取消。
      */
     fun requestSubtitleList(
         cid: Long,
         bvid: String,
-        callback: IServerCallback<BiliSubtitleListContainer>
+        callback: IServerCallback<BiliSubtitleListContainer>,
+        onRequest: (Call<ResponseBody>) -> Unit
     ) {
         val params = linkedMapOf<String, Any>(
             "bvid" to bvid,
@@ -536,6 +537,7 @@ class BiliVideoRepository(
                     val fullUrl =
                         NetworkConfig.buildFullUrl(path = "/x/player/wbi/v2", params = data)
                     biliOriginalContentService.requestSubtitleList(url = fullUrl)
+                        .also(onRequest)
                         .enqueue(object : Callback<ResponseBody> {
                             override fun onResponse(
                                 call: Call<ResponseBody?>,
@@ -568,24 +570,21 @@ class BiliVideoRepository(
                                             message = container.message
                                         )
                                     }
-                                } catch (e: Exception) {
-                                    e.printStackTrace()
+                                } catch (_: Exception) {
                                     callback.onFailure(
                                         httpCode = 0,
                                         code = 0,
-                                        message = e.message
-                                            ?: CommonLibs.getString(id = R.string.error_unknown)
+                                        message = CommonLibs.getString(id = R.string.error_unable_to_retrieve_content)
                                     )
                                 }
                             }
 
                             override fun onFailure(call: Call<ResponseBody?>, error: Throwable) {
-                                error.printStackTrace()
+                                if (call.isCanceled) return
                                 callback.onFailure(
                                     httpCode = 0,
                                     code = 0,
-                                    message = error.message
-                                        ?: CommonLibs.getString(id = R.string.error_unknown)
+                                    message = CommonLibs.getString(id = R.string.error_unable_to_retrieve_content)
                                 )
                             }
                         })
@@ -598,54 +597,54 @@ class BiliVideoRepository(
     }
 
     /**
-     * 请求具体字幕文件数据，并解析为BccSubtitle
+     * 请求具体字幕文件数据并解析为 BccSubtitle，返回请求供调用方取消。
      */
     fun requestSubtitleData(
         url: String,
         callback: IServerCallback<BccSubtitle>
-    ) {
+    ): Call<ResponseBody> {
         // url可能是 //aisubtitle.hdslb.com/...
         val fullUrl = if (url.startsWith("//")) "https:$url" else url
-        biliOriginalContentService.requestSubtitleData(url = fullUrl)
-            .enqueue(object : Callback<ResponseBody> {
-                override fun onResponse(
-                    call: Call<ResponseBody?>,
-                    response: Response<ResponseBody?>
-                ) {
-                    try {
-                        val bodyString = response.body()?.string() ?: run {
-                            callback.onFailure(
-                                httpCode = response.code(),
-                                code = 0,
-                                message = CommonLibs.getString(id = R.string.error_unable_to_retrieve_content)
-                            )
-                            return
-                        }
-                        val bccSubtitle = Gson().fromJson(bodyString, BccSubtitle::class.java)
-                        callback.onSuccess(
+        val request = biliOriginalContentService.requestSubtitleData(url = fullUrl)
+        request.enqueue(object : Callback<ResponseBody> {
+            override fun onResponse(
+                call: Call<ResponseBody?>,
+                response: Response<ResponseBody?>
+            ) {
+                try {
+                    val bodyString = response.body()?.string() ?: run {
+                        callback.onFailure(
                             httpCode = response.code(),
                             code = 0,
-                            message = "",
-                            data = bccSubtitle
+                            message = CommonLibs.getString(id = R.string.error_unable_to_retrieve_content)
                         )
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                        callback.onFailure(
-                            httpCode = 0,
-                            code = 0,
-                            message = e.message ?: CommonLibs.getString(id = R.string.error_unknown)
-                        )
+                        return
                     }
-                }
-
-                override fun onFailure(call: Call<ResponseBody?>, error: Throwable) {
-                    error.printStackTrace()
+                    val bccSubtitle = Gson().fromJson(bodyString, BccSubtitle::class.java)
+                    callback.onSuccess(
+                        httpCode = response.code(),
+                        code = 0,
+                        message = "",
+                        data = bccSubtitle
+                    )
+                } catch (_: Exception) {
                     callback.onFailure(
                         httpCode = 0,
                         code = 0,
-                        message = error.message ?: CommonLibs.getString(id = R.string.error_unknown)
+                        message = CommonLibs.getString(id = R.string.error_unable_to_retrieve_content)
                     )
                 }
-            })
+            }
+
+            override fun onFailure(call: Call<ResponseBody?>, error: Throwable) {
+                if (call.isCanceled) return
+                callback.onFailure(
+                    httpCode = 0,
+                    code = 0,
+                    message = CommonLibs.getString(id = R.string.error_unable_to_retrieve_content)
+                )
+            }
+        })
+        return request
     }
 }

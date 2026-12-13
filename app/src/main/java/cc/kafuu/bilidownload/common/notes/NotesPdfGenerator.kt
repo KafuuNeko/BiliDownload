@@ -3,66 +3,50 @@ package cc.kafuu.bilidownload.common.notes
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.graphics.pdf.PdfDocument
-import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import androidx.core.graphics.scale
+import cc.kafuu.bilidownload.R
 import cc.kafuu.bilidownload.common.network.model.BccItem
 import cc.kafuu.bilidownload.common.network.model.BccSubtitle
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFprobeKit
 import com.arthenica.ffmpegkit.ReturnCode
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 
-/**
- * 图文笔记生成器（新增功能）：把一集的字幕和 720P 视频流合成为横版 PDF 笔记。
- *
- * 排版规格与 bili-to-notes 桌面脚本保持一致：
- * - 横版页面，字幕逐行排（一条字幕一行，不合并）
- * - 按字幕中点时间截图，穿插在对应字幕行下方，图下小字标注时间段
- * - 截图裁掉顶部 25%（去掉课件标题栏/水印）
- * - 画面去重：相邻画面变化像素占比低于阈值时不再重复放图
- *
- * 本类只做本地文件处理（输入视频文件 + BCC 字幕，输出 PDF 文件），
- * 网络请求（字幕列表、播放流、低清流下载）由调用方负责。
- * 所有方法都是阻塞式的，必须在 IO 线程调用。
- */
+/** 在 IO 线程按字幕中点逐帧抽取、裁顶去重并排版，长视频不保留历史截图。 */
 object NotesPdfGenerator {
-
+    /** 缺帧仅统计抽取失败，主动去重的相邻画面不属于缺帧。 */
     data class Result(
         val lineCount: Int,
         val imageCount: Int,
-        /** 视频时长与字幕结束时间差超过 5 秒时为 true，仅提示不对齐，不中断生成。 */
+        val failedFrameCount: Int,
         val durationMismatch: Boolean
     )
 
-    private const val PAGE_WIDTH = 842   // A4 横版 @72dpi
-    private const val PAGE_HEIGHT = 595
-    private const val MARGIN = 36f
-    private const val CROP_TOP_RATIO = 0.25f
-    private const val CHANGE_THRESHOLD = 0.003f  // 变化像素占比 0.3%
+    private const val CHANGE_THRESHOLD = 0.003f
     private const val SIG_WIDTH = 128
     private const val SIG_HEIGHT = 72
+    private const val DURATION_TOLERANCE_SECONDS = 5.0
 
     /**
-     * 生成笔记 PDF。
-     *
-     * @param context 用于定位缓存目录（临时帧文件）
-     * @param title 笔记标题（视频标题）
-     * @param subtitle BCC 字幕数据（body 为逐条字幕）
-     * @param videoFile 已下载到本地的视频文件（720P 流）
-     * @param outFile 输出 PDF 文件（会被覆盖）
+     * 从独占工作目录内的视频生成 PDF，调用方负责清理输入及未交付的输出。
+     * 无法识别视频流时直接失败，个别时间点缺帧时保留字幕供用户决定是否导出。
      */
-    fun generate(
+    suspend fun generate(
         context: Context,
         title: String,
         subtitle: BccSubtitle,
@@ -70,224 +54,244 @@ object NotesPdfGenerator {
         outFile: File
     ): Result {
         val items = subtitle.body.orEmpty().filter { it.content.isNotBlank() }
-        require(items.isNotEmpty()) { "字幕为空" }
-        require(videoFile.exists() && videoFile.length() > 0) { "视频文件不存在" }
+        require(items.isNotEmpty() && videoFile.length() > 0)
+        currentCoroutineContext().ensureActive()
+        val media =
+            requireNotNull(FFprobeKit.getMediaInformation(videoFile.absolutePath).mediaInformation)
+        require(media.streams.orEmpty().any { it.type == "video" })
+        val duration = media.duration?.toDoubleOrNull()
+        val mismatch =
+            duration != null && abs(duration - items.last().to) > DURATION_TOLERANCE_SECONDS
 
-        val frameDir = File(context.cacheDir, "notes_frames_${System.currentTimeMillis()}")
-        frameDir.mkdirs()
+        // 复用临时文件，抽取失败时绝不读取上一条字幕的截图。
+        val frame = File.createTempFile("frame", ".jpg", videoFile.parentFile)
         try {
-            // 1) 逐条截图 + 去重，保留的帧以裁顶后的 JPEG 落盘，避免长视频内存爆炸
-            val keptFrameByIndex = mutableMapOf<Int, File>()
-            var lastSignature: IntArray? = null
-            items.forEachIndexed { index, item ->
-                val mid = (item.from + item.to) / 2.0
-                val rawFrame = File(frameDir, "raw_$index.jpg")
-                if (!extractFrame(videoFile, mid, rawFrame)) return@forEachIndexed
-                val cropped = decodeCropped(rawFrame) ?: return@forEachIndexed
-                rawFrame.delete()
-                val signature = signatureOf(cropped)
-                val changed = lastSignature?.let {
-                    changedRatio(it, signature) > CHANGE_THRESHOLD
-                } ?: true
-                if (changed) {
-                    val kept = File(frameDir, "kept_$index.jpg")
-                    FileOutputStream(kept).use { out ->
-                        cropped.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                    }
-                    keptFrameByIndex[index] = kept
-                    lastSignature = signature
-                }
-                cropped.recycle()
+            NotesPdfWriter(file = outFile).use { writer ->
+                writer.start()
+                val layout = NotesLayout(context = context, writer = writer)
+                layout.drawTitle(title = title)
+                val result = renderItems(
+                    items = items, videoFile = videoFile, frame = frame,
+                    layout = layout, durationMismatch = mismatch
+                )
+                currentCoroutineContext().ensureActive()
+                writer.finish()
+                return result
             }
-
-            // 2) 时长对齐提示（字幕最后一条结束时间 vs 视频时长）
-            val videoDuration = probeDurationSeconds(videoFile)
-            val mismatch = videoDuration?.let { abs(it - items.last().to) > 5.0 } ?: false
-
-            // 3) 排版写 PDF
-            writePdf(
-                title = title,
-                items = items,
-                keptFrameByIndex = keptFrameByIndex,
-                outFile = outFile
-            )
-            return Result(
-                lineCount = items.size,
-                imageCount = keptFrameByIndex.size,
-                durationMismatch = mismatch
-            )
         } finally {
-            frameDir.deleteRecursively()
+            frame.delete()
         }
     }
 
-    /** 用 FFmpegKit 在指定时间点抽一帧。-ss 放在 -i 前走快速定位。 */
-    private fun extractFrame(videoFile: File, timeSec: Double, outFile: File): Boolean {
-        val args = arrayOf(
-            "-ss", String.format(Locale.US, "%.3f", timeSec),
-            "-i", videoFile.absolutePath,
-            "-frames:v", "1",
-            "-q:v", "3",
-            "-y", outFile.absolutePath
+    /** 每条字幕都参与排版，只有成功插图才替换上一张画面的签名。 */
+    private suspend fun renderItems(
+        items: List<BccItem>,
+        videoFile: File,
+        frame: File,
+        layout: NotesLayout,
+        durationMismatch: Boolean
+    ): Result {
+        var lastSignature: IntArray? = null
+        var imageCount = 0
+        var failedFrameCount = 0
+        for (item in items) {
+            currentCoroutineContext().ensureActive()
+            val midpointSeconds = (item.from + item.to) / 2.0
+            val bitmap =
+                extractFrame(videoFile = videoFile, timeSeconds = midpointSeconds, frame = frame)
+            if (bitmap == null) {
+                failedFrameCount++
+                layout.drawSubtitle(content = item.content.trim())
+                continue
+            }
+
+            // 截图直接绘制到当前页，下一次抽帧前即释放本帧。
+            try {
+                val signature = signatureOf(bitmap = bitmap)
+                val previous = lastSignature
+                val duplicate = previous != null &&
+                    changedRatio(previous = previous, current = signature) <= CHANGE_THRESHOLD
+                if (duplicate) {
+                    layout.drawSubtitle(content = item.content.trim())
+                    continue
+                }
+                layout.drawFrame(item = item, bitmap = bitmap)
+                lastSignature = signature
+                imageCount++
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        return Result(
+            lineCount = items.size, imageCount = imageCount,
+            failedFrameCount = failedFrameCount, durationMismatch = durationMismatch
         )
-        val session = FFmpegKit.executeWithArguments(args)
-        return ReturnCode.isSuccess(session.returnCode) && outFile.exists() && outFile.length() > 0
     }
 
-    /** 解码帧图并裁掉顶部 CROP_TOP_RATIO。返回的 Bitmap 由调用方负责 recycle。 */
-    private fun decodeCropped(frameFile: File): Bitmap? {
-        val bitmap = BitmapFactory.decodeFile(frameFile.absolutePath) ?: return null
-        val cropPx = (bitmap.height * CROP_TOP_RATIO).toInt()
-        if (cropPx <= 0 || cropPx >= bitmap.height) return bitmap
-        val cropped = Bitmap.createBitmap(bitmap, 0, cropPx, bitmap.width, bitmap.height - cropPx)
-        if (cropped !== bitmap) bitmap.recycle()
-        return cropped
+    /** 先裁去顶部四分之一，再约束解码尺寸。取消仅终止当前会话，等原生写入退出后才能清理目录。 */
+    private suspend fun extractFrame(videoFile: File, timeSeconds: Double, frame: File): Bitmap? {
+        if (!timeSeconds.isFinite() || timeSeconds < 0) return null
+        if (frame.exists() && !frame.delete()) throw IOException("Cannot reset frame")
+        val args = arrayOf(
+            "-loglevel",
+            "error",
+            "-ss",
+            String.format(Locale.US, "%.3f", timeSeconds),
+            "-i",
+            videoFile.absolutePath,
+            "-frames:v",
+            "1",
+            "-vf",
+            "crop=iw:ih*0.75:0:ih*0.25,scale='min(iw,1540)':'min(ih,1080)':force_original_aspect_ratio=decrease",
+            "-q:v",
+            "3",
+            "-y",
+            frame.absolutePath
+        )
+        // 取消等待时也要等回调确认原生线程已放开输出文件。
+        val completed = CompletableDeferred<Boolean>()
+        val session = FFmpegKit.executeWithArgumentsAsync(args) {
+            completed.complete(ReturnCode.isSuccess(it.returnCode))
+        }
+        try {
+            if (!completed.await() || frame.length() == 0L) return null
+            return BitmapFactory.decodeFile(frame.absolutePath)
+        } finally {
+            if (!completed.isCompleted) {
+                session.cancel()
+                withContext(NonCancellable) { completed.await() }
+            }
+        }
     }
 
     /** 把画面缩到 128x72 取像素签名，用于相邻画面变化比对。 */
     private fun signatureOf(bitmap: Bitmap): IntArray {
-        val scaled = Bitmap.createScaledBitmap(bitmap, SIG_WIDTH, SIG_HEIGHT, true)
+        val scaled = bitmap.scale(width = SIG_WIDTH, height = SIG_HEIGHT)
         val pixels = IntArray(SIG_WIDTH * SIG_HEIGHT)
-        scaled.getPixels(pixels, 0, SIG_WIDTH, 0, 0, SIG_WIDTH, SIG_HEIGHT)
-        if (scaled !== bitmap) scaled.recycle()
-        return pixels
+        try {
+            scaled.getPixels(pixels, 0, SIG_WIDTH, 0, 0, SIG_WIDTH, SIG_HEIGHT)
+            return pixels
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
+        }
     }
 
     /** 两帧之间“明显变化”的像素占比（任一通道差 > 30 计为变化）。 */
-    private fun changedRatio(a: IntArray, b: IntArray): Float {
-        if (a.size != b.size) return 1f
+    private fun changedRatio(previous: IntArray, current: IntArray): Float {
+        if (previous.size != current.size) return 1f
         var changed = 0
-        for (i in a.indices) {
-            val pa = a[i]
-            val pb = b[i]
+        for (i in previous.indices) {
+            val pa = previous[i]
+            val pb = current[i]
             val dr = abs(Color.red(pa) - Color.red(pb))
             val dg = abs(Color.green(pa) - Color.green(pb))
             val db = abs(Color.blue(pa) - Color.blue(pb))
             if (max(dr, max(dg, db)) > 30) changed++
         }
-        return changed.toFloat() / a.size
+        return changed.toFloat() / previous.size
     }
 
-    private fun probeDurationSeconds(videoFile: File): Double? = runCatching {
-        val session = FFprobeKit.getMediaInformation(videoFile.absolutePath)
-        session.mediaInformation?.duration?.toDoubleOrNull()
-    }.getOrNull()
+}
 
-    private fun formatTime(sec: Double): String {
-        val total = sec.toInt()
-        return String.format(Locale.US, "%02d:%02d", total / 60, total % 60)
+/** 横版笔记的文本换行和图片布局。坐标使用 PDF 点，由写入器负责页面像素缩放。 */
+private class NotesLayout(private val context: Context, private val writer: NotesPdfWriter) {
+    private val margin = 36f
+    private val contentWidth = NotesPdfWriter.WIDTH - margin * 2
+    private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 17f
+        typeface = Typeface.DEFAULT_BOLD
+        color = Color.rgb(0x1a, 0x1a, 0x2e)
+    }
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 12.5f
+        color = Color.rgb(0x22, 0x22, 0x22)
+    }
+    private val captionPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 9f
+        color = Color.rgb(0x66, 0x66, 0x66)
+    }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private var y = margin
+
+    /** 标题只排在第一页。 */
+    fun drawTitle(title: String) =
+        drawTextBlock(content = title, paint = titlePaint, gapAfter = 14f)
+
+    /** 去重或缺帧仍应保留完整的字幕行。 */
+    fun drawSubtitle(content: String) =
+        drawTextBlock(content = content, paint = textPaint, gapAfter = 5f)
+
+    private fun ensureSpace(height: Float) {
+        if (y + height <= NotesPdfWriter.HEIGHT - margin) return
+        writer.finishPage()
+        y = margin
     }
 
-    private fun writePdf(
-        title: String,
-        items: List<BccItem>,
-        keptFrameByIndex: Map<Int, File>,
-        outFile: File
+    /** 按系统排版结果逐行分页，长字幕可以跨页，搜索文字与绘制位置一致。 */
+    private fun drawTextBlock(
+        content: String,
+        paint: TextPaint,
+        gapAfter: Float,
+        frameHeight: Float = 0f
     ) {
-        val contentWidth = PAGE_WIDTH - MARGIN * 2
-
-        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 17f
-            typeface = Typeface.DEFAULT_BOLD
-            color = Color.rgb(0x1a, 0x1a, 0x2e)
-        }
-        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 12.5f
-            color = Color.rgb(0x22, 0x22, 0x22)
-        }
-        val captionPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 9f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
-            color = Color.rgb(0x88, 0x88, 0x88)
-        }
-        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-        val document = PdfDocument()
-        var pageNumber = 0
-        var page: PdfDocument.Page? = null
-        var canvas: Canvas? = null
-        var y = MARGIN
-
-        fun startPage() {
-            pageNumber++
-            val info = PdfDocument.PageInfo.Builder(PAGE_WIDTH, PAGE_HEIGHT, pageNumber).create()
-            page = document.startPage(info)
-            canvas = page!!.canvas
-            y = MARGIN
-        }
-
-        fun finishPage() {
-            page?.let { document.finishPage(it) }
-            page = null
-            canvas = null
-        }
-
-        /** 当前页剩余空间不足 height 时换页。 */
-        fun ensure(height: Float) {
-            if (y + height > PAGE_HEIGHT - MARGIN) {
-                finishPage()
-                startPage()
-            }
-        }
-
-        fun drawTextBlock(
-            content: String,
-            paint: TextPaint,
-            gapAfter: Float
-        ) {
-            val layout = StaticLayout.Builder
-                .obtain(content, 0, content.length, paint, contentWidth.toInt())
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+        val layout =
+            StaticLayout.Builder.obtain(content, 0, content.length, paint, contentWidth.toInt())
                 .setLineSpacing(0f, 1.15f)
                 .setIncludePad(false)
                 .build()
-            ensure(layout.height.toFloat() + gapAfter)
-            val c = canvas ?: return
-            c.save()
-            c.translate(MARGIN, y)
-            layout.draw(c)
-            c.restore()
-            y += layout.height + gapAfter
+        // 能放进同一页的字幕和插图一起换页，避免字幕留在上一页末尾。
+        val blockHeight = layout.height + gapAfter + frameHeight
+        if (blockHeight <= NotesPdfWriter.HEIGHT - margin * 2) ensureSpace(height = blockHeight)
+        for (line in 0 until layout.lineCount) {
+            val height = (layout.getLineBottom(line) - layout.getLineTop(line)).toFloat()
+            ensureSpace(height = height)
+            val value =
+                content.substring(layout.getLineStart(line), layout.getLineEnd(line)).trimEnd()
+            val baseline = y + layout.getLineBaseline(line) - layout.getLineTop(line)
+            val left = margin + layout.getLineLeft(line)
+            writer.canvas.drawText(value, left, baseline, paint)
+            writer.addText(content = value, left = left, baseline = baseline, size = paint.textSize)
+            y += height
         }
+        y += gapAfter
+    }
 
-        try {
-            startPage()
-            drawTextBlock(title, titlePaint, gapAfter = 14f)
+    /** 截图等比居中，时间标注和截图始终位于同一页。 */
+    fun drawFrame(item: BccItem, bitmap: Bitmap) {
+        val maxHeight = NotesPdfWriter.HEIGHT - margin * 2 - 30f
+        val scale = minOf(contentWidth / bitmap.width, maxHeight / bitmap.height)
+        val width = bitmap.width * scale
+        val height = bitmap.height * scale
+        drawTextBlock(
+            content = item.content.trim(),
+            paint = textPaint,
+            gapAfter = 5f,
+            frameHeight = height + 27f
+        )
+        ensureSpace(height = height + 27f)
+        val left = margin + (contentWidth - width) / 2
+        writer.canvas.drawBitmap(
+            bitmap,
+            null,
+            RectF(left, y, left + width, y + height),
+            bitmapPaint
+        )
+        y += height + 12f
 
-            items.forEachIndexed { index, item ->
-                // 字幕逐行排：一条字幕一行
-                drawTextBlock(item.content.trim(), textPaint, gapAfter = 5f)
+        // 标注字幕时间段及实际请求的截图中点。
+        val caption = context.getString(
+            R.string.notes_frame_caption,
+            formatTime(seconds = item.from),
+            formatTime(seconds = item.to),
+            formatTime(seconds = (item.from + item.to) / 2.0)
+        )
+        writer.canvas.drawText(caption, left, y, captionPaint)
+        writer.addText(content = caption, left = left, baseline = y, size = captionPaint.textSize)
+        y += 15f
+    }
 
-                val frameFile = keptFrameByIndex[index] ?: return@forEachIndexed
-                val bitmap = BitmapFactory.decodeFile(frameFile.absolutePath)
-                    ?: return@forEachIndexed
-                try {
-                    var drawWidth = contentWidth
-                    var drawHeight = drawWidth * bitmap.height / bitmap.width
-                    val maxImageHeight = PAGE_HEIGHT - MARGIN * 2 - 30f
-                    if (drawHeight > maxImageHeight) {
-                        drawHeight = maxImageHeight
-                        drawWidth = drawHeight * bitmap.width / bitmap.height
-                    }
-                    val caption = "⏱ ${formatTime(item.from)}–${formatTime(item.to)}" +
-                        " · 截图取自 ${formatTime((item.from + item.to) / 2.0)}"
-                    ensure(drawHeight + 16f + 12f)
-                    val c = canvas ?: return@forEachIndexed
-                    val left = MARGIN + (contentWidth - drawWidth) / 2f
-                    val dest = RectF(left, y, left + drawWidth, y + drawHeight)
-                    c.drawBitmap(bitmap, null, dest, bitmapPaint)
-                    y += drawHeight + 3f
-                    c.drawText(caption, left, y + 9f, captionPaint)
-                    y += 16f + 8f
-                } finally {
-                    bitmap.recycle()
-                }
-            }
-            finishPage()
-            FileOutputStream(outFile).use { out -> document.writeTo(out) }
-        } finally {
-            runCatching { finishPage() }
-            document.close()
-        }
+    private fun formatTime(seconds: Double): String {
+        val total = seconds.toInt()
+        return String.format(Locale.US, "%02d:%02d", total / 60, total % 60)
     }
 }

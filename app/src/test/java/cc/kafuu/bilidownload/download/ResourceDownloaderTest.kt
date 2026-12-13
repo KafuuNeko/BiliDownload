@@ -325,6 +325,48 @@ class ResourceDownloaderTest {
         }
     }
 
+    /** 三个过期地址不能在同源分块重试时耗尽刷新机会。 */
+    @Test
+    fun threeForbiddenSources_stillReachRefreshedStream() = runBlocking {
+        verifySourceFallback(code = 403, includeWorkingBackup = false)
+    }
+
+    @Test
+    fun threeRejectedSources_stillReachRefreshedStream() = runBlocking {
+        verifySourceFallback(code = 567, includeWorkingBackup = false)
+    }
+
+    @Test
+    fun threeForbiddenSources_tryFourthBeforeRefresh() = runBlocking {
+        verifySourceFallback(code = 403, includeWorkingBackup = true)
+    }
+
+    /** 同一台回环服务器模拟 DASH 主备地址，断言请求顺序和最终成品。 */
+    private suspend fun verifySourceFallback(code: Int, includeWorkingBackup: Boolean) {
+        var refreshes = 0
+        DownloadTestServer { request ->
+            if (request.path.endsWith("/valid")) response(body = "complete") else response(code = code)
+        }.use { server ->
+            val rejected = (1..3).map { "${server.url}/$it" }
+            val valid = "${server.url}/valid"
+            download(
+                urls = if (includeWorkingBackup) rejected + valid else rejected,
+                refresh = {
+                    refreshes++
+                    listOf(valid)
+                }
+            )
+            assertEquals("complete", output.readText())
+            assertEquals(if (includeWorkingBackup) 0 else 1, refreshes)
+            assertEquals(
+                listOf("1", "2", "3", "valid"),
+                server.requests.map { it.path.substringAfterLast('/') }.distinct()
+            )
+            assertEquals("bytes=0-4194303", server.requests[1].headers["range"])
+            assertTrue(server.requests.size <= 6)
+        }
+    }
+
     /** 非标准服务端错误同样受既有恢复预算约束，不能无限重试或刷新。 */
     @Test
     fun unrecognizedServerError_stopsWithinSharedBudget() = runBlocking {

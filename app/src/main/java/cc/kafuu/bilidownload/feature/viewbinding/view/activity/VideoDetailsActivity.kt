@@ -1,6 +1,7 @@
 package cc.kafuu.bilidownload.feature.viewbinding.view.activity
 
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -61,10 +62,9 @@ class VideoDetailsActivity : CoreActivity<ActivityVideoDetailsBinding, VideoDeta
 
     // 临时保存弹幕数据，用于在用户选择文件后导出
     private var mPendingDanmakuList: List<BiliXmlDanmaku>? = null
+
     // 临时保存字幕数据，用于在用户选择文件后导出
     private var mPendingBccSubtitle: BccSubtitle? = null
-    // 临时保存生成的笔记PDF文件，用于在用户选择文件后导出
-    private var mPendingNotesFile: File? = null
 
     private lateinit var mSaveCoverLauncher: ActivityResultLauncher<Intent>
     private lateinit var mSaveDanmakuLauncher: ActivityResultLauncher<Intent>
@@ -104,8 +104,8 @@ class VideoDetailsActivity : CoreActivity<ActivityVideoDetailsBinding, VideoDeta
             )
             mViewModel.biliVideoPageListLiveData.value.orEmpty()
                 .filter { mViewModel.partSelectionLiveData.value?.isSelected(it) == true }.forEach {
-                onItemLoadingStatusChanged(it)
-            }
+                    onItemLoadingStatusChanged(it)
+                }
         }
     }
 
@@ -200,23 +200,26 @@ class VideoDetailsActivity : CoreActivity<ActivityVideoDetailsBinding, VideoDeta
         }
     }
 
+    /** 重建时先按原顺序注册启动器，选择器在前台时只接收原请求的结果。 */
     private fun initSaveNotesLauncher() {
-        val contracts = ActivityResultContracts.StartActivityForResult()
-        mSaveNotesLauncher = registerForActivityResult(contracts) {
-            val notesFile = mPendingNotesFile
-            if (it.resultCode == RESULT_OK && it.data != null) {
-                val uri = it.data?.data ?: return@registerForActivityResult
-                if (notesFile != null) {
-                    lifecycleScope.launch {
-                        mViewModel.exportNotesToUri(uri, notesFile)
-                    }
-                }
-            } else {
-                // 用户取消选择位置时删除缓存的笔记文件，避免残留
-                notesFile?.delete()
+        mSaveNotesLauncher =
+            registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                mViewModel.finishNotesExport(
+                    uri = result.data?.data,
+                    cancelled = result.resultCode != RESULT_OK
+                )
             }
-            // 清理临时数据
-            mPendingNotesFile = null
+        mViewModel.notesConfirmation.observe(this) { part ->
+            if (part == null) return@observe
+            lifecycleScope.launch {
+                val confirmed =
+                    confirmNotes(message = getString(R.string.generate_notes_confirm_message))
+                mViewModel.onNotesConfirmed(part = part, confirmed = confirmed)
+            }
+        }
+        mViewModel.pendingNotes.observe(this) { request ->
+            if (request == null || request.choosingDestination) return@observe
+            lifecycleScope.launch { onExportNotes(request = request) }
         }
     }
 
@@ -286,14 +289,6 @@ class VideoDetailsActivity : CoreActivity<ActivityVideoDetailsBinding, VideoDeta
             onExportSubtitle(action)
         }
 
-        is VideoDetailsViewModel.Companion.ShowGenerateNotesConfirmAction -> {
-            onShowGenerateNotesConfirm(action)
-        }
-
-        is VideoDetailsViewModel.Companion.ExportNotesAction -> {
-            onExportNotes(action)
-        }
-
         else -> super.onViewAction(action)
     }
 
@@ -324,33 +319,48 @@ class VideoDetailsActivity : CoreActivity<ActivityVideoDetailsBinding, VideoDeta
         mSaveSubtitleLauncher.launch(intent)
     }
 
-    private fun onExportNotes(action: VideoDetailsViewModel.Companion.ExportNotesAction) {
-        // 保存待导出的笔记文件
-        mPendingNotesFile = action.pdfFile
-        // 创建文件选择Intent
+    /** 警告在系统选择器之前交付，用户可放弃只有字幕或部分截图缺失的笔记。 */
+    private suspend fun onExportNotes(request: VideoDetailsViewModel.PendingNotes) {
+        val warnings = buildList {
+            if (request.durationMismatch) add(getString(R.string.notes_duration_mismatch_message))
+            if (request.imageCount == 0) {
+                add(getString(R.string.notes_no_frames))
+            } else if (request.failedFrameCount > 0) {
+                add(getString(R.string.notes_partial_frames, request.failedFrameCount))
+            }
+        }
+        if (warnings.isNotEmpty() && !confirmNotes(message = warnings.joinToString("\n"))) {
+            if (mViewModel.pendingNotes.value == request) {
+                mViewModel.finishNotesExport(uri = null, cancelled = true)
+            }
+            return
+        }
+
+        // 先保存选择器在途状态，避免 Activity 重建后再次发出相同的创建请求。
+        if (!mViewModel.beginNotesExport(request = request)) return
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/pdf"
-            putExtra(Intent.EXTRA_TITLE, action.fileName)
+            putExtra(Intent.EXTRA_TITLE, request.fileName)
         }
-        // 启动文件选择
-        mSaveNotesLauncher.launch(intent)
+        try {
+            mSaveNotesLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            mViewModel.finishNotesExport(uri = null, cancelled = false)
+        } catch (_: SecurityException) {
+            mViewModel.finishNotesExport(uri = null, cancelled = false)
+        }
     }
 
-    private fun onShowGenerateNotesConfirm(
-        action: VideoDetailsViewModel.Companion.ShowGenerateNotesConfirmAction
-    ) {
-        lifecycleScope.launch {
-            val result = ConfirmDialog.buildDialog(
-                CommonLibs.getString(R.string.text_generate_notes),
-                CommonLibs.getString(R.string.generate_notes_confirm_message),
-                CommonLibs.getString(R.string.text_cancel),
-                CommonLibs.getString(R.string.text_confirm)
-            ).showAndWaitResult(this@VideoDetailsActivity)
-            if (result is ResultWrapper.Success && result.value) {
-                mViewModel.confirmGenerateNotes(action.part)
-            }
-        }
+    private suspend fun confirmNotes(message: String): Boolean {
+        val dialog = ConfirmDialog.buildDialog(
+            title = getString(R.string.text_generate_notes),
+            message = message,
+            leftButtonText = getString(R.string.text_cancel),
+            rightButtonText = getString(R.string.text_confirm)
+        )
+        val result = dialog.showAndWaitResult(lifecycleOwner = this, waitWhenInvisible = true)
+        return result is ResultWrapper.Success && result.value
     }
 
     private fun onShowSaveCoverConfirm(action: VideoDetailsViewModel.Companion.ShowSaveCoverConfirmAction) {

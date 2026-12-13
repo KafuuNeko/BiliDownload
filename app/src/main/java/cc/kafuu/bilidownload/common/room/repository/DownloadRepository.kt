@@ -18,6 +18,7 @@ import cc.kafuu.bilidownload.common.storage.ResourcePublishBatchResult
 import cc.kafuu.bilidownload.common.storage.ResourcePublishResult
 import cc.kafuu.bilidownload.common.utils.DownloadFileNameUtils
 import cc.kafuu.bilidownload.common.utils.MimeTypeUtils
+import kotlinx.coroutines.CancellationException
 import java.io.File
 
 /** 维护下载任务、DASH 选择和资源记录，协调事务创建与文件发布。 */
@@ -313,6 +314,8 @@ object DownloadRepository {
                 updateOrInsertResource(checkpoint)
             }
             ResourcePublishResult.Success(published)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Log.e(TAG, "Unable to publish resource ${entity.id}", e)
             ResourcePublishResult.Failure(
@@ -337,13 +340,20 @@ object DownloadRepository {
     ): ResourcePublishBatchResult {
         val publishedResources = mutableListOf<DownloadResourceEntity>()
         val failures = mutableListOf<ResourcePublishResult.Failure>()
-        queryResourcesByTaskId(taskId).forEach { resource ->
-            when (val result = publishResourceIfNeeded(resource, forcePublish)) {
+        val dashTypes =
+            mDownloadDashDao.queryDashListByTaskEntityId(id = taskId).map { it.type }.toSet()
+        queryResourcesByTaskId(taskId = taskId).forEach { resource ->
+            when (val result =
+                publishResourceIfNeeded(entity = resource, forcePublish = forcePublish)) {
                 is ResourcePublishResult.Success -> publishedResources += result.resource
                 is ResourcePublishResult.Failure -> failures += result
             }
         }
-        return ResourcePublishBatchResult(publishedResources, failures)
+        return ResourcePublishBatchResult(
+            publishedResources = publishedResources,
+            failures = failures,
+            dashTypes = dashTypes
+        )
     }
 
     /**

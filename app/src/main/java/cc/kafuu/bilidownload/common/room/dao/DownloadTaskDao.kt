@@ -9,6 +9,17 @@ import androidx.room.Update
 import cc.kafuu.bilidownload.common.room.dto.DownloadTaskWithVideoDetails
 import cc.kafuu.bilidownload.common.room.entity.DownloadTaskEntity
 
+// 准备阶段断网时尚无详情行。列表、失败重试和详情页都以原任务为准，联网后自动显示补齐的标题。
+private const val TASK_DETAILS = """
+    SELECT task.id, task.groupId, task.status, task.biliBvid, task.biliCid, task.createTime,
+           COALESCE(video.title, task.biliBvid) AS title,
+           COALESCE(video.description, '') AS description, COALESCE(video.cover, '') AS cover,
+           COALESCE(part.partTitle, CAST(task.biliCid AS TEXT)) AS partTitle
+    FROM DownloadTask task
+    LEFT JOIN BiliVideoMain video ON task.biliBvid = video.biliBvid
+    LEFT JOIN BiliVideoPart part ON task.biliBvid = part.biliBvid AND task.biliCid = part.biliCid
+"""
+
 @Dao
 interface DownloadTaskDao {
     @Insert
@@ -26,54 +37,16 @@ interface DownloadTaskDao {
     @Query("SELECT * FROM DownloadTask WHERE status IN (:statuses)")
     suspend fun queryDownloadTask(vararg statuses: Int): List<DownloadTaskEntity>
 
-    @Query(
-        """
-        SELECT task.id, task.groupId, task.status, task.biliBvid, task.biliCid,
-               task.createTime, video.title, video.description, video.cover, part.partTitle
-        FROM DownloadTask task
-        INNER JOIN BiliVideoMain video ON task.biliBvid = video.biliBvid
-        INNER JOIN BiliVideoPart part ON task.biliBvid = part.biliBvid AND task.biliCid = part.biliCid
-        WHERE task.status IN (:statuses)
-        ORDER BY task.id DESC
-    """
-    )
+    @Query(TASK_DETAILS + " WHERE task.status IN (:statuses) ORDER BY task.id DESC")
     fun queryDownloadTasksDetailsLiveData(vararg statuses: Int): LiveData<List<DownloadTaskWithVideoDetails>>
 
-    @Query(
-        """
-        SELECT task.id, task.groupId, task.status, task.biliBvid, task.biliCid,
-               task.createTime, video.title, video.description, video.cover, part.partTitle
-        FROM DownloadTask task
-        INNER JOIN BiliVideoMain video ON task.biliBvid = video.biliBvid
-        INNER JOIN BiliVideoPart part ON task.biliBvid = part.biliBvid AND task.biliCid = part.biliCid
-        WHERE task.status IN (:statuses)
-        ORDER BY task.id DESC
-    """
-    )
+    @Query(TASK_DETAILS + " WHERE task.status IN (:statuses) ORDER BY task.id DESC")
     suspend fun queryDownloadTasksDetails(vararg statuses: Int): List<DownloadTaskWithVideoDetails>
 
-    @Query(
-        """
-        SELECT task.id, task.groupId, task.status, task.biliBvid, task.biliCid,
-               task.createTime, video.title, video.description, video.cover, part.partTitle
-        FROM DownloadTask task
-        INNER JOIN BiliVideoMain video ON task.biliBvid = video.biliBvid
-        INNER JOIN BiliVideoPart part ON task.biliBvid = part.biliBvid AND task.biliCid = part.biliCid
-        WHERE task.id = :entityId
-    """
-    )
+    @Query(TASK_DETAILS + " WHERE task.id = :entityId")
     fun queryDownloadTaskDetailByTaskId(entityId: Long): LiveData<DownloadTaskWithVideoDetails>
 
-    @Query(
-        """
-        SELECT task.id, task.groupId, task.status, task.biliBvid, task.biliCid,
-               task.createTime, video.title, video.description, video.cover, part.partTitle
-        FROM DownloadTask task
-        INNER JOIN BiliVideoMain video ON task.biliBvid = video.biliBvid
-        INNER JOIN BiliVideoPart part ON task.biliBvid = part.biliBvid AND task.biliCid = part.biliCid
-        WHERE task.id = :entityId
-    """
-    )
+    @Query(TASK_DETAILS + " WHERE task.id = :entityId")
     suspend fun queryDownloadTaskDetailsByTaskId(entityId: Long): DownloadTaskWithVideoDetails?
 
     @Query("SELECT * FROM DownloadTask WHERE id = :id")
