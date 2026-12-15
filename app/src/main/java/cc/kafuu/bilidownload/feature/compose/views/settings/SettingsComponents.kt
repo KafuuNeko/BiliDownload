@@ -257,10 +257,10 @@ fun SettingsNavigationItem(
  *
  * @param iconRes 左侧图标资源 ID。
  * @param title 开关标题。
- * @param description 开关说明文案。
  * @param checked 当前开关状态。
  * @param onCheckedChange 开关状态变化回调。
  * @param modifier 外部布局修饰符。
+ * @param description 可选的开关补充说明文案，如设备不支持原因。
  * @param enabled 是否允许切换。
  * @param statusBadge 可选的状态微徽章（如“设备不支持”）。
  */
@@ -268,10 +268,10 @@ fun SettingsNavigationItem(
 fun SettingsSwitchItem(
     @DrawableRes iconRes: Int,
     title: String,
-    description: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    description: String? = null,
     enabled: Boolean = true,
     statusBadge: String? = null,
 ) {
@@ -291,7 +291,7 @@ fun SettingsSwitchItem(
         SettingsIconBadge(iconRes = iconRes, highlighted = checked, enabled = enabled)
         Spacer(modifier = Modifier.width(12.dp))
 
-        // 标题行支持可选状态徽章，副文案保留舒适行高
+        // 标题行支持可选状态徽章，存在补充说明时再展开副文案
         Column(modifier = Modifier.weight(1f)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -311,12 +311,14 @@ fun SettingsSwitchItem(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(3.dp))
-            Text(
-                text = description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (!description.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         Spacer(modifier = Modifier.width(12.dp))

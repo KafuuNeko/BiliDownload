@@ -75,8 +75,6 @@
     <string name="me_section_general">通用</string>
     <string name="me_section_about">关于与支持</string>
     <string name="me_section_account_and_data">数据与账号</string>
-    <string name="me_settings_subtitle">存储路径、命名规则、下载源与播放</string>
-    <string name="me_clear_data_subtitle">清理已完成与失败的下载记录</string>
     <string name="me_account_login_badge">去登录</string>
     <string name="text_resource_not_selected">未选择</string>
     <string name="text_resource_only_video">仅下载视频</string>
@@ -231,7 +229,6 @@
     <string name="settings_section_post_processing">文件后处理</string>
     <string name="settings_section_playback">播放体验</string>
     <string name="settings_picture_in_picture_playback">小窗播放</string>
-    <string name="settings_picture_in_picture_playback_desc">播放视频时返回或切换到其他应用，自动进入画中画</string>
     <string name="settings_picture_in_picture_playback_unsupported_desc">需要 Android 8.0 或支持画中画的设备</string>
     <string name="settings_picture_in_picture_unsupported_badge">设备不支持</string>
     <string name="settings_download_path">下载路径</string>
@@ -293,9 +290,7 @@
     <string name="settings_preset_ali">阿里云</string>
     <string name="settings_preset_cos">腾讯云</string>
     <string name="settings_delete_source_files_after_merge">合成后删除源文件</string>
-    <string name="settings_delete_source_files_after_merge_desc">视频合成成功后自动删除单独的音频和视频文件</string>
     <string name="settings_auto_remux_audio_after_download">自动转换音频封装</string>
-    <string name="settings_auto_remux_audio_after_download_desc">下载完成后尝试将音频无损转封装为 AAC、FLAC 等音频专用格式</string>
     <string name="settings_batch_quality_mismatch">批量下载画质不一致时</string>
     <string name="settings_batch_quality_mismatch_auto">自动降级</string>
     <string name="settings_batch_quality_mismatch_auto_desc">以首次选择的画质为上限，自动使用最高可用画质并优先保持编码</string>

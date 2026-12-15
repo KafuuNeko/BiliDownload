@@ -75,8 +75,6 @@
     <string name="me_section_general">General</string>
     <string name="me_section_about">About &amp; Support</string>
     <string name="me_section_account_and_data">Data &amp; Account</string>
-    <string name="me_settings_subtitle">Storage path, naming rules, download source &amp; playback</string>
-    <string name="me_clear_data_subtitle">Clear completed and failed download records</string>
     <string name="me_account_login_badge">Sign In</string>
     <string name="text_resource_not_selected">Not Selected</string>
     <string name="text_resource_only_video">Only Video</string>
@@ -231,7 +229,6 @@
     <string name="settings_section_post_processing">Post-Processing</string>
     <string name="settings_section_playback">Playback</string>
     <string name="settings_picture_in_picture_playback">Picture-in-Picture Playback</string>
-    <string name="settings_picture_in_picture_playback_desc">Keep playing video in a small window when you go back or switch to another app</string>
     <string name="settings_picture_in_picture_playback_unsupported_desc">Requires Android 8.0 or a device that supports picture-in-picture</string>
     <string name="settings_picture_in_picture_unsupported_badge">Unsupported</string>
     <string name="settings_download_path">Download Path</string>
@@ -293,9 +290,7 @@
     <string name="settings_preset_ali">Alibaba Cloud</string>
     <string name="settings_preset_cos">Tencent Cloud</string>
     <string name="settings_delete_source_files_after_merge">Delete Source Files After Merge</string>
-    <string name="settings_delete_source_files_after_merge_desc">Automatically delete the separate audio and video files after a successful merge</string>
     <string name="settings_auto_remux_audio_after_download">Auto Convert Audio Container</string>
-    <string name="settings_auto_remux_audio_after_download_desc">After downloading, copy audio streams into codec-specific containers such as AAC or FLAC when possible</string>
     <string name="settings_batch_quality_mismatch">When Batch Download Qualities Differ</string>
     <string name="settings_batch_quality_mismatch_auto">Automatically Downgrade</string>
     <string name="settings_batch_quality_mismatch_auto_desc">Use the selected quality as a ceiling, choose the highest available quality, and prefer the same codec</string>

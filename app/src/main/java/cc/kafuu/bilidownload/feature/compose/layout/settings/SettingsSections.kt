@@ -110,7 +110,6 @@ internal fun DownloadAndNetworkSection(
         customHost = state.downloadSourceCustomHost,
     )
     val batchModeTitle = batchQualityModeLabel(mode = state.batchQualityMismatchMode)
-    val batchModeDesc = batchQualityModeDescription(mode = state.batchQualityMismatchMode)
 
     // 汇总当前下载源与批量画质策略的紧凑摘要
     SettingsSection(title = stringResource(id = R.string.settings_section_download_and_network)) {
@@ -127,8 +126,7 @@ internal fun DownloadAndNetworkSection(
         SettingsNavigationItem(
             iconRes = R.drawable.ic_settings_quality,
             title = stringResource(id = R.string.settings_batch_quality_mismatch),
-            subtitle = batchModeDesc,
-            trailingValue = batchModeTitle,
+            subtitle = batchModeTitle,
             onClick = onOpenBatchQualitySheet,
         )
     }
@@ -150,7 +148,6 @@ internal fun PostProcessingSection(
         SettingsSwitchItem(
             iconRes = R.drawable.ic_action_delete,
             title = stringResource(id = R.string.settings_delete_source_files_after_merge),
-            description = stringResource(id = R.string.settings_delete_source_files_after_merge_desc),
             checked = state.deleteSourceFilesAfterMerge,
             onCheckedChange = { enabled ->
                 onIntent(SettingsUiIntent.SetDeleteSourceFilesAfterMerge(enabled = enabled))
@@ -163,7 +160,6 @@ internal fun PostProcessingSection(
         SettingsSwitchItem(
             iconRes = R.drawable.ic_music,
             title = stringResource(id = R.string.settings_auto_remux_audio_after_download),
-            description = stringResource(id = R.string.settings_auto_remux_audio_after_download_desc),
             checked = state.autoRemuxAudioAfterDownload,
             onCheckedChange = { enabled ->
                 onIntent(SettingsUiIntent.SetAutoRemuxAudioAfterDownload(enabled = enabled))
@@ -183,10 +179,10 @@ internal fun PlaybackSection(
     state: SettingsUiState.Normal,
     onIntent: (SettingsUiIntent) -> Unit,
 ) {
-    val descriptionRes = if (state.isPictureInPictureSupported) {
-        R.string.settings_picture_in_picture_playback_desc
+    val unsupportedDescription = if (state.isPictureInPictureSupported) {
+        null
     } else {
-        R.string.settings_picture_in_picture_playback_unsupported_desc
+        stringResource(id = R.string.settings_picture_in_picture_playback_unsupported_desc)
     }
     val unsupportedBadge = if (state.isPictureInPictureSupported) {
         null
@@ -194,12 +190,12 @@ internal fun PlaybackSection(
         stringResource(id = R.string.settings_picture_in_picture_unsupported_badge)
     }
 
-    // 不支持画中画的设备显示状态徽章并禁用切换
+    // 不支持画中画的设备显示状态徽章与不可用原因，并禁用切换
     SettingsSection(title = stringResource(id = R.string.settings_section_playback)) {
         SettingsSwitchItem(
             iconRes = R.drawable.ic_settings_pip,
             title = stringResource(id = R.string.settings_picture_in_picture_playback),
-            description = stringResource(id = descriptionRes),
+            description = unsupportedDescription,
             checked = state.pictureInPicturePlaybackEnabled,
             enabled = state.isPictureInPictureSupported,
             statusBadge = unsupportedBadge,
@@ -262,20 +258,5 @@ private fun batchQualityModeLabel(mode: BatchQualityMismatchMode): String = when
 
     BatchQualityMismatchMode.SKIP -> {
         stringResource(id = R.string.settings_batch_quality_mismatch_skip)
-    }
-}
-
-@Composable
-private fun batchQualityModeDescription(mode: BatchQualityMismatchMode): String = when (mode) {
-    BatchQualityMismatchMode.AUTO_FALLBACK -> {
-        stringResource(id = R.string.settings_batch_quality_mismatch_auto_desc)
-    }
-
-    BatchQualityMismatchMode.ASK -> {
-        stringResource(id = R.string.settings_batch_quality_mismatch_ask_desc)
-    }
-
-    BatchQualityMismatchMode.SKIP -> {
-        stringResource(id = R.string.settings_batch_quality_mismatch_skip_desc)
     }
 }

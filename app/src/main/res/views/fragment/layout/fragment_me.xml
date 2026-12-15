@@ -143,23 +143,12 @@
                         android:background="@drawable/shape_me_icon_badge_primary"
                         android:src="@drawable/ic_me_settings" />
 
-                    <LinearLayout
+                    <androidx.appcompat.widget.AppCompatTextView
+                        style="@style/MeRowTitleStyle"
                         android:layout_width="0dp"
-                        android:layout_height="wrap_content"
                         android:layout_marginStart="12dp"
                         android:layout_weight="1"
-                        android:orientation="vertical">
-
-                        <androidx.appcompat.widget.AppCompatTextView
-                            style="@style/MeRowTitleStyle"
-                            android:text="@string/text_settings" />
-
-                        <androidx.appcompat.widget.AppCompatTextView
-                            style="@style/MeRowSubtitleStyle"
-                            android:ellipsize="end"
-                            android:maxLines="2"
-                            android:text="@string/me_settings_subtitle" />
-                    </LinearLayout>
+                        android:text="@string/text_settings" />
 
                     <androidx.appcompat.widget.AppCompatImageView style="@style/MeTrailingArrowStyle" />
                 </LinearLayout>
@@ -326,25 +315,14 @@
                             android:background="@drawable/shape_me_icon_badge_danger"
                             android:src="@drawable/ic_action_delete" />
 
-                        <LinearLayout
+                        <androidx.appcompat.widget.AppCompatTextView
+                            style="@style/MeRowTitleStyle"
                             android:layout_width="0dp"
-                            android:layout_height="wrap_content"
                             android:layout_marginStart="12dp"
                             android:layout_weight="1"
-                            android:orientation="vertical">
-
-                            <androidx.appcompat.widget.AppCompatTextView
-                                style="@style/MeRowTitleStyle"
-                                android:text="@{viewModel.clearingDataLiveData ? @string/tv_clearing_data : @string/tv_clear_data}"
-                                android:textColor="@color/color_delete_on_container"
-                                tools:text="清除数据" />
-
-                            <androidx.appcompat.widget.AppCompatTextView
-                                style="@style/MeRowSubtitleStyle"
-                                android:ellipsize="end"
-                                android:maxLines="2"
-                                android:text="@string/me_clear_data_subtitle" />
-                        </LinearLayout>
+                            android:text="@{viewModel.clearingDataLiveData ? @string/tv_clearing_data : @string/tv_clear_data}"
+                            android:textColor="@color/color_delete_on_container"
+                            tools:text="清除数据" />
 
                         <androidx.appcompat.widget.AppCompatImageView style="@style/MeTrailingArrowStyle" />
                     </LinearLayout>
