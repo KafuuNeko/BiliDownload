@@ -74,10 +74,21 @@ class BiliDanmakuProtoParserTest {
         )
     }
 
+    /** 验证超过 32 位的弹幕 id 完整保留，不会在移位时被截断。 */
+    @Test
+    fun danmakuIdLargerThanIntIsPreserved() {
+        val examples = listOf(1L, 0xFFFF_FFFFL, 1_234_567_890_123_456_789L)
+        examples.forEach { id ->
+            val data = createProtoReply(progressMillis = 0, id = id)
+            assertEquals(id, BiliDanmakuProtoParser.parseFromProto(data = data).single().danmakuId)
+        }
+    }
+
     /** 构造只改变出现时间的完整弹幕元素，使用真实 Protobuf 线格式经过生产解析器。 */
-    private fun createProtoReply(progressMillis: Int): ByteArray {
-        // 固定 id=1、mode=1、fontsize=25、color=0、mid_hash="u"、content="test"、ctime=1。
-        val element = byteArrayOf(0x08, 0x01, 0x10) + encodeVarint(value = progressMillis) +
+    private fun createProtoReply(progressMillis: Int, id: Long = 1L): ByteArray {
+        // 固定 mode=1、fontsize=25、color=0、mid_hash="u"、content="test"、ctime=1。
+        val element = byteArrayOf(0x08) + encodeVarint(value = id) +
+            byteArrayOf(0x10) + encodeVarint(value = progressMillis.toLong()) +
             byteArrayOf(
                 0x18, 0x01, 0x20, 0x19, 0x28, 0x00, 0x32, 0x01, 0x75,
                 0x3A, 0x04, 0x74, 0x65, 0x73, 0x74, 0x40, 0x01,
@@ -86,15 +97,15 @@ class BiliDanmakuProtoParserTest {
         return byteArrayOf(0x0A, element.size.toByte()) + element
     }
 
-    /** 为测试回复编码非负的毫秒值。 */
-    private fun encodeVarint(value: Int): ByteArray {
+    /** 为测试回复编码非负整数。 */
+    private fun encodeVarint(value: Long): ByteArray {
         var remaining = value
         val output = ByteArrayOutputStream()
-        while (remaining > 0x7F) {
-            output.write((remaining and 0x7F) or 0x80)
+        while (remaining > 0x7FL) {
+            output.write((remaining and 0x7FL).toInt() or 0x80)
             remaining = remaining ushr 7
         }
-        output.write(remaining)
+        output.write(remaining.toInt())
         return output.toByteArray()
     }
 }
