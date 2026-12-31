@@ -174,7 +174,7 @@ object BiliDanmakuProtoParser {
 
         do {
             b = dis.readByte().toInt() and 0xFF
-            result = result or (((b and 0x7F) shl shift).toLong())
+            result = result or ((b and 0x7F).toLong() shl shift)
             shift += 7
         } while (b and 0x80 != 0)
 
